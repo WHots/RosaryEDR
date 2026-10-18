@@ -10,8 +10,9 @@ use std::ptr::{null, null_mut};
 use windows_sys::Wdk::Foundation::{NtQueryObject, ObjectBasicInformation};
 use windows_sys::Wdk::Storage::FileSystem::{NtOpenProcessToken, NtQueryInformationToken};
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation, ProcessProtectionInformation, ProcessWow64Information};
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER, STATUS_BUFFER_TOO_SMALL};
-use windows_sys::Win32::Security::{LookupPrivilegeNameW, TokenPrivileges, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SE_PRIVILEGE_REMOVED, TOKEN_PRIVILEGES, TOKEN_QUERY};
+use windows_sys::Win32::Foundation::{GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, STATUS_BUFFER_TOO_SMALL};
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::{IsValidSid, LookupAccountSidW, LookupPrivilegeNameW, TokenPrivileges, TokenUser, LUID_AND_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_PRIVILEGE_ENABLED, SE_PRIVILEGE_REMOVED, SID, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER};
 use windows_sys::Win32::System::Threading::{PEB, PROCESS_BASIC_INFORMATION, RTL_USER_PROCESS_PARAMETERS};
 use windows_sys::Win32::System::WindowsProgramming::PUBLIC_OBJECT_BASIC_INFORMATION;
 
@@ -25,6 +26,16 @@ pub struct ProcessProtection
     pub protection_type: u8,
     pub audit: bool,
     pub signer: u8,
+}
+
+
+/// Owned primary-token user SID and resolved account/domain strings, empty when lookup fails; this identifies the running account, not necessarily the original creator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessAccount
+{
+    pub sid: String,
+    pub account_name: String,
+    pub domain: String,
 }
 
 
@@ -222,6 +233,197 @@ pub fn query_enabled_process_privileges(handle: BorrowedHandle<'_>, print_errors
 }
 
 
+/// Queries a borrowed process with PROCESS_QUERY_INFORMATION for its primary-token account; name lookup failures retain the SID with empty strings, and print_errors controls reporting.
+/// SAFETY: The owned token closes on every return path. The pointer-aligned buffer fits TOKEN_USER and a maximum-size SID; returned lengths, SID alignment, and the complete SID range are checked before native SID APIs. The converted SID string is copied and LocalFree releases its allocation before subsequent fallible operations. Name buffers are checked before slicing and decoded as valid UTF-16.
+pub fn query_process_account(handle: BorrowedHandle<'_>, print_errors: bool) -> io::Result<ProcessAccount>
+{
+    let mut token_handle = null_mut();
+    let status = unsafe
+    {
+        NtOpenProcessToken(handle.as_raw_handle(), TOKEN_QUERY, &mut token_handle)
+    };
+
+    if status < 0
+    {
+        return Err(error_handle::handle_ntstatus_error(status, "NtOpenProcessToken(TOKEN_QUERY) for account", print_errors));
+    }
+
+    if token_handle.is_null()
+    {
+        let error = io::Error::new(io::ErrorKind::InvalidData, "NtOpenProcessToken reported success without returning a token handle.");
+        let _ = error_handle::handle_std_error(&error, "Querying process account", print_errors);
+        return Err(error);
+    }
+
+    let token = unsafe
+    {
+        OwnedHandle::from_raw_handle(token_handle)
+    };
+
+    let mut buffer = [0_usize; (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
+    let mut returned_length = 0;
+    let status = unsafe
+    {
+        NtQueryInformationToken(token.as_raw_handle(), TokenUser, buffer.as_mut_ptr().cast(), size_of_val(&buffer) as u32, &mut returned_length)
+    };
+
+    if status < 0
+    {
+        return Err(error_handle::handle_ntstatus_error(status, "NtQueryInformationToken(TokenUser)", print_errors));
+    }
+
+    let returned_length = returned_length as usize;
+    let sid_header_size = offset_of!(SID, SubAuthority);
+
+    if returned_length < size_of::<TOKEN_USER>() + sid_header_size || returned_length > size_of_val(&buffer)
+    {
+        let error = io::Error::new(io::ErrorKind::InvalidData, "Token user returned an invalid buffer length.");
+        let _ = error_handle::handle_std_error(&error, "NtQueryInformationToken(TokenUser)", print_errors);
+
+        return Err(error);
+    }
+
+    let user = unsafe
+    {
+        buffer.as_ptr().cast::<TOKEN_USER>().read()
+    };
+
+    let sid = user.User.Sid;
+    let sid_offset = (sid as usize).checked_sub(buffer.as_ptr() as usize).filter(|&offset| offset >= size_of::<TOKEN_USER>() && offset <= returned_length - sid_header_size && (sid as usize).is_multiple_of(size_of::<u32>()));
+
+    let Some(sid_offset) = sid_offset else
+    {
+        let error = io::Error::new(io::ErrorKind::InvalidData, "Token user SID is outside its returned buffer or is misaligned.");
+        let _ = error_handle::handle_std_error(&error, "Reading TokenUser", print_errors);
+
+        return Err(error);
+    };
+
+    let subauthority_count = unsafe
+    {
+        sid.cast::<u8>().add(offset_of!(SID, SubAuthorityCount)).read() as usize
+    };
+
+    let sid_length = sid_header_size + subauthority_count * size_of::<u32>();
+
+    if sid_length > returned_length - sid_offset || unsafe { IsValidSid(sid) } == 0
+    {
+        let error = io::Error::new(io::ErrorKind::InvalidData, "Token user SID is invalid or exceeds its returned buffer.");
+        let _ = error_handle::handle_std_error(&error, "Reading TokenUser", print_errors);
+
+        return Err(error);
+    }
+
+    let mut sid_text = null_mut();
+
+    let result = unsafe
+    {
+        ConvertSidToStringSidW(sid, &mut sid_text)
+    };
+
+    if result == 0
+    {
+        return Err(error_handle::handle_last_error("ConvertSidToStringSidW", print_errors));
+    }
+
+    let sid_string = unsafe
+    {
+        let mut length = 0;
+
+        while *sid_text.add(length) != 0
+        {
+            length += 1;
+        }
+
+        let value = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, length));
+        LocalFree(sid_text.cast());
+        value
+    };
+
+    let mut account = ProcessAccount
+    {
+        sid: sid_string,
+        account_name: String::new(),
+        domain: String::new(),
+    };
+
+    let mut name_length = 0;
+    let mut domain_length = 0;
+    let mut account_type = 0;
+
+    let result = unsafe
+    {
+        LookupAccountSidW(null(), sid, null_mut(), &mut name_length, null_mut(), &mut domain_length, &mut account_type)
+    };
+
+    if result == 0
+    {
+        let code = unsafe
+        {
+            GetLastError()
+        };
+
+        if code != ERROR_INSUFFICIENT_BUFFER
+        {
+            let _ = error_handle::handle_win32_error(code, "LookupAccountSidW sizing (retaining account SID)", print_errors);
+            return Ok(account);
+        }
+    }
+
+    let mut name_buffer = Vec::<u16>::new();
+    let mut domain_buffer = Vec::<u16>::new();
+
+    for (buffer, length) in [(&mut name_buffer, name_length), (&mut domain_buffer, domain_length)]
+    {
+        let length = length.max(1) as usize;
+
+        if let Err(reserve_error) = buffer.try_reserve_exact(length)
+        {
+            let error = io::Error::new(io::ErrorKind::OutOfMemory, reserve_error);
+            let _ = error_handle::handle_std_error(&error, "Allocating process account name buffers", print_errors);
+
+            return Err(error);
+        }
+
+        buffer.resize(length, 0);
+    }
+
+    name_length = name_buffer.len() as u32;
+    domain_length = domain_buffer.len() as u32;
+
+    let result = unsafe
+    {
+        LookupAccountSidW(null(), sid, name_buffer.as_mut_ptr(), &mut name_length, domain_buffer.as_mut_ptr(), &mut domain_length, &mut account_type)
+    };
+
+    if result == 0
+    {
+        let _ = error_handle::handle_last_error("LookupAccountSidW (retaining account SID)", print_errors);
+        return Ok(account);
+    }
+
+    if name_length as usize >= name_buffer.len() || domain_length as usize >= domain_buffer.len()
+    {
+        let error = io::Error::new(io::ErrorKind::InvalidData, "Process account name or domain exceeds its returned buffer.");
+        let _ = error_handle::handle_std_error(&error, "LookupAccountSidW", print_errors);
+
+        return Err(error);
+    }
+
+    for (value, buffer) in [(&mut account.account_name, &name_buffer[..name_length as usize]), (&mut account.domain, &domain_buffer[..domain_length as usize])]
+    {
+        *value = String::from_utf16(buffer).map_err(|error|
+        {
+            let error = io::Error::new(io::ErrorKind::InvalidData, error);
+            let _ = error_handle::handle_std_error(&error, "Decoding process account name or domain", print_errors);
+            error
+        })?;
+    }
+
+    Ok(account)
+}
+
+
 /// Reads normalized native x64 or WoW64 process parameters from a borrowed handle with query and PROCESS_VM_READ access; returns owned current-directory and full command-line values, optionally reporting failures.
 /// SAFETY: Only bounded native reads access target addresses. Query sizes, pointer arithmetic, parameter lengths, UTF-16 descriptors, and exact transfers are checked. String reads fill byte slices covering initialized u16 buffers exactly; remote pointers are never dereferenced locally.
 pub fn query_process_parameters(handle: BorrowedHandle<'_>, print_errors: bool) -> io::Result<ProcessParameters>
@@ -308,9 +510,12 @@ pub fn query_process_parameters(handle: BorrowedHandle<'_>, print_errors: bool) 
     };
 
     let mut pointer = [0_u8; 8];
+
     read_bytes(parameters_pointer_address, &mut pointer[..pointer_size], "NtReadVirtualMemory(PEB ProcessParameters)")?;
+
     let parameters_address = u64::from_le_bytes(pointer) as usize;
     let mut parameters = [0_u8; size_of::<RTL_USER_PROCESS_PARAMETERS>()];
+
     read_bytes(parameters_address, &mut parameters[..prefix_size], "NtReadVirtualMemory(process parameters prefix)")?;
 
     let maximum_length = u32::from_le_bytes([parameters[0], parameters[1], parameters[2], parameters[3]]) as usize;
@@ -366,6 +571,7 @@ pub fn query_process_parameters(handle: BorrowedHandle<'_>, print_errors: bool) 
         }
 
         wide.resize(byte_length / size_of::<u16>(), 0);
+
         let bytes = unsafe
         {
             std::slice::from_raw_parts_mut(wide.as_mut_ptr().cast::<u8>(), byte_length)

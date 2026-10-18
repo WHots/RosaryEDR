@@ -1,444 +1,203 @@
 # Generic process telemetry
 
-The Generic folder collects general metadata from an already-open Windows process.
-[data.rs](data.rs) combines the queries in [helpers.rs](helpers.rs),
-[handle_objects.rs](handle_objects.rs), and [window_objects.rs](window_objects.rs)
-into one owned record. Call the individual
-queries directly when only part of the metadata is needed.
-
-This component targets Windows x64 and uses the project's existing
-`windows-sys` 0.61.2 dependency. See the [telemetry README](../README.md) for the
-related PE inspection components.
-
-## Files and current integration
+[data.rs](data.rs) centralizes eight queries into owned `ProcessData`. Query individual helpers when only part of the metadata is needed. Windows x64; current integration is [test-only](../README.md#current-integration).
 
 | File | Responsibility |
 | --- | --- |
-| [data.rs](data.rs) | Defines owned records and exposes `collect_process_data`. |
-| [helpers.rs](helpers.rs) | Queries native object/process information, protection, enabled primary-token privileges, current directory, and full command line. |
-| [handle_objects.rs](handle_objects.rs) | Owns handle snapshots, native object-type layouts, type-name resolution, and per-type counts. |
-| [window_objects.rs](window_objects.rs) | Enumerates process-owned windows on the current desktop and returns window metadata, total HWND count, and invisible count. |
+| [data.rs](data.rs) | Collector, `ObjectData`, `ProcessBasicData`, `ProcessData`; re-exports `ProcessProtection`, `ProcessAccount`, `ProcessWindowData`. |
+| [helpers.rs](helpers.rs) | Object/process metadata, protection, privileges, account, parameters. |
+| [handle_objects.rs](handle_objects.rs) | Handle snapshots and per-type counts. |
+| [window_objects.rs](window_objects.rs) | Desktop window enumeration and visibility. |
 
-The declarations in [src/main.rs](../../../main.rs) currently load these files
-only for test builds:
+## API and access
 
-- `crate::process_telemetry_tests` loads `data.rs`.
-- `crate::process_telemetry_tests::helpers` loads `helpers.rs`.
-- `crate::process_telemetry_tests::handle_objects` loads `handle_objects.rs`.
-- `crate::process_telemetry_tests::window_objects` loads `window_objects.rs`.
-- `crate::process_handle_tests` loads [handle.rs](../../handle.rs) and provides `open_process`.
-- `crate::process_imports` loads [imports.rs](../../imports.rs) and supplies `NtReadVirtualMemory`.
+All functions take `handle: BorrowedHandle<'_>, print_errors: bool` and return `io::Result<T>`. Borrow with `handle.as_handle()`; the caller owns/closes the process handle. `print_errors` enables stderr diagnostics, not automatic data printing.
 
-The runtime starts the ETW process monitor. Generic telemetry is not yet called
-from process-start callbacks.
+Access shorthand: query = `PROCESS_QUERY_INFORMATION`; limited = `PROCESS_QUERY_LIMITED_INFORMATION`; read = `PROCESS_VM_READ`. Token queries separately open an owned token with `TOKEN_QUERY`.
 
-## Collect a complete record
+| Function | T | Access | Native operation |
+| --- | --- | --- | --- |
+| `collect_process_data` | `ProcessData` | query + read | Runs the eight helpers below in table order. |
+| `helpers::query_object_basic_information` | `PUBLIC_OBJECT_BASIC_INFORMATION` | Valid object handle | `NtQueryObject(ObjectBasicInformation)` |
+| `helpers::query_process_basic_information` | `PROCESS_BASIC_INFORMATION` | query or limited | `NtQueryInformationProcess(ProcessBasicInformation)` |
+| `helpers::query_process_protection` | `ProcessProtection` | query or limited | `NtQueryInformationProcess(ProcessProtectionInformation)` |
+| `helpers::query_enabled_process_privileges` | `Vec<String>` | query | `NtOpenProcessToken`, `NtQueryInformationToken(TokenPrivileges)` |
+| `helpers::query_process_account` | `ProcessAccount` | query | `TokenUser`, SID conversion, account lookup |
+| `handle_objects::query_process_handle_type_counts` | `BTreeMap<String, usize>` | query | `ProcessHandleInformation`, `NtQueryObject(ObjectTypesInformation)` |
+| `helpers::query_process_parameters` | `ProcessParameters` | query or limited, plus read | Native/WoW64 PEB selection, `NtReadVirtualMemory` |
+| `window_objects::query_process_windows` | `ProcessWindowData` | query or limited | PID-filtered top-level/child/message-only enumeration |
 
-```rust
-pub fn collect_process_data(handle: BorrowedHandle<'_>, print_errors: bool) -> std::io::Result<ProcessData>
-```
+The collector returns the first error unchanged, with no partial record. Account-name lookup alone is optional: SID plus empty names is successful. Basic native object/process structures are copied into the corresponding owned snake_case fields; fixed-size queries validate returned lengths.
 
-The collector runs these queries in order:
+## Returned records
 
-1. `query_object_basic_information`.
-2. `query_process_basic_information`.
-3. `query_process_protection`.
-4. `query_enabled_process_privileges`.
-5. `query_process_handle_type_counts`.
-6. `query_process_parameters`.
-7. `query_process_windows`.
-
-It returns the first error unchanged. A failure produces no partial record or
-default values. Use individual helpers if the caller needs to handle each query's
-failure separately.
-Handle-type counts are stored in `ProcessData::handle_type_counts`. Complete
-collection requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`.
+Records own their data and contain no owned handles or borrowed remote pointers. `ProcessData` supports `Debug, Clone, PartialEq, Eq` and can outlive its source handle. Keep this complete field inventory synchronized whenever Generic results change; add new complete-collection results in `data.rs`.
 
 ### ProcessData
 
-| Field | Type | Contents |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `object` | `ObjectData` | Handle attributes, granted access, and object reference counts. |
-| `process` | `ProcessBasicData` | Process status, native PEB address, affinity, priority, PID, and parent PID. |
-| `protection` | `ProcessProtection` | Raw protection byte and decoded fields. |
-| `enabled_privileges` | `Vec<String>` | Names of currently enabled primary-token privileges. |
-| `handle_type_counts` | `BTreeMap<String, usize>` | Counts of handles owned by the process, keyed by native type name such as `File`, `Process`, `Thread`, or `Event`. |
-| `current_directory` | `PathBuf` | Current working directory read from the selected target process parameters. |
-| `command_line` | `OsString` | Full command-line text, including the executable and its arguments. |
-| `window_objects` | `ProcessWindowData` | Process-owned windows observed on the current desktop, total window-handle count, and invisible count. |
+| `object` | `ObjectData` | Queried object/handle metadata. |
+| `process` | `ProcessBasicData` | Native process metadata. |
+| `protection` | `ProcessProtection` | Raw/decoded process protection. |
+| `enabled_privileges` | `Vec<String>` | Enabled primary-token privilege names. |
+| `process_account` | `ProcessAccount` | Primary-token SID and resolved name strings. |
+| `handle_type_counts` | `BTreeMap<String, usize>` | Owned-handle counts by native type name, sorted by name. |
+| `current_directory` | `PathBuf` | Current directory from process parameters. |
+| `command_line` | `OsString` | Full stored command line, including quoting/arguments. |
+| `window_objects` | `ProcessWindowData` | Process-owned windows on the collector's current desktop. |
 
-The record owns its data and contains no owned handles or borrowed pointers.
-Window handles are retained only as numeric snapshot values. It supports
-`Debug`, `Clone`, `PartialEq`, and `Eq`, can outlive the source handle, and can
-be moved or shared across threads.
+Eight queries fill nine fields: the parameter query supplies both path and command line.
 
 ### ObjectData
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `attributes` | `u32` | Native attributes associated with the queried handle. |
-| `granted_access` | `PROCESS_ACCESS_RIGHTS` | Access mask actually granted to this handle. |
-| `handle_count` | `u32` | Number of open handles referring to the object across the system. |
-| `pointer_count` | `u32` | Number of kernel references to the object. |
-| `reserved` | `[u32; 10]` | Native reserved values, preserved without interpretation. |
+| `attributes` | `u32` | Native queried-handle attributes. |
+| `granted_access` | `PROCESS_ACCESS_RIGHTS` | Access actually granted to this handle. |
+| `handle_count` | `u32` | Open handles referencing this object across the system. |
+| `pointer_count` | `u32` | Kernel references to this object. |
+| `reserved` | `[u32; 10]` | Uninterpreted native reserved values. |
 
-The counts describe references to the object; they do not count handles owned by
-the target process. An object query can also accept other object types, so success
-alone does not establish that the supplied handle refers to a process.
-See Microsoft's [object-information contract](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryobject).
+These are object reference counts, separate from handles owned by the target process. The standalone object query also accepts non-process objects.
 
 ### ProcessBasicData
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `exit_status` | `NTSTATUS` | Native process exit status. |
-| `peb_base_address` | `usize` | Numeric native PEB address in the target's address space. |
-| `affinity_mask` | `usize` | Process affinity mask reported by the native query. |
-| `base_priority` | `i32` | Process base priority. |
-| `process_id` | `usize` | Identifier of the queried process. |
-| `parent_process_id` | `usize` | Parent process identifier reported by the native query. |
+| `exit_status` | `NTSTATUS` | Native exit status. |
+| `peb_base_address` | `usize` | Remote native PEB address; does not select/read WoW64 PEB32. |
+| `affinity_mask` | `usize` | Native affinity mask. |
+| `base_priority` | `i32` | Native base priority. |
+| `process_id` | `usize` | Queried PID. |
+| `parent_process_id` | `usize` | Reported parent PID. |
 
-Identifiers, affinity, and addresses retain their native width. This field is
-the native PEB address: the basic-information helper does not read PEB contents
-or select a WoW64 PEB32. The parameter helper separately selects the appropriate
-PEB for its reads. Use the [PE helpers](../PE/helpers.rs) for image-address
-discovery. Do not dereference a remote address in the caller's address space.
-See Microsoft's [process-information contract](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess).
+Identifiers/addresses retain native width. Never dereference remote addresses locally.
 
 ### ProcessProtection
 
-`ProcessProtection` is defined in `helpers.rs` and re-exported by `data.rs`.
+Defined in `helpers.rs`; re-exported by `data.rs`.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `level` | `u8` | Original native protection byte. |
-| `protection_type` | `u8` | Low three bits: `level & 0x07`. |
-| `audit` | `bool` | Whether bit three is set: `level & 0x08 != 0`. |
-| `signer` | `u8` | High four bits: `level >> 4`. |
+| `level` | `u8` | Original protection byte. |
+| `protection_type` | `u8` | `level & 0x07`; 0 none, 1 protected-light, 2 protected. |
+| `audit` | `bool` | `level & 0x08 != 0`. |
+| `signer` | `u8` | `level >> 4`: 0 none, 1 Authenticode, 2 CodeGen, 3 Antimalware, 4 Lsa, 5 Windows, 6 WinTcb, 7 WinSystem, 8 App. |
 
-The raw byte and numeric categories are preserved without rejecting unknown
-values. The signer category describes OS process protection; the helper does not
-verify the executable's file signature.
+Unknown categories are preserved. Protection metadata does not verify executable signatures.
 
-## Individual helpers
+### ProcessAccount
 
-Every helper accepts `handle: BorrowedHandle<'_>` and `print_errors: bool`.
-Metadata and parameter queries live in `helpers.rs`; handle-type counting lives
-in `handle_objects.rs`; window enumeration lives in `window_objects.rs`.
+Defined in `helpers.rs`; re-exported by `data.rs`.
 
-| Helper | Return type | Native operation |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `query_object_basic_information` | `io::Result<PUBLIC_OBJECT_BASIC_INFORMATION>` | `NtQueryObject(ObjectBasicInformation)` |
-| `query_process_basic_information` | `io::Result<PROCESS_BASIC_INFORMATION>` | `NtQueryInformationProcess(ProcessBasicInformation)` |
-| `query_process_protection` | `io::Result<ProcessProtection>` | `NtQueryInformationProcess(ProcessProtectionInformation)` |
-| `query_enabled_process_privileges` | `io::Result<Vec<String>>` | `NtOpenProcessToken(TOKEN_QUERY)` followed by `NtQueryInformationToken(TokenPrivileges)` |
-| `handle_objects::query_process_handle_type_counts` | `io::Result<BTreeMap<String, usize>>` | `NtQueryInformationProcess(ProcessHandleInformation)` and `NtQueryObject(ObjectTypesInformation)` |
-| `query_process_parameters` | `io::Result<ProcessParameters>` | Selects the native/WoW64 PEB with `NtQueryInformationProcess`, then reads parameter strings through `NtReadVirtualMemory`. |
-| `window_objects::query_process_windows` | `io::Result<ProcessWindowData>` | `GetProcessId`, `EnumWindows`, `EnumChildWindows`, `FindWindowExW(HWND_MESSAGE)`, `GetWindowThreadProcessId`, and `IsWindowVisible`. |
+| `sid` | `String` | Primary-token user SID, e.g. `S-1-5-18`. |
+| `account_name` | `String` | Resolved account name; `""` when lookup fails. |
+| `domain` | `String` | Resolved domain/computer name; `""` on lookup failure or a successful empty domain. |
 
-The object and process helpers return the existing `windows-sys` structures.
-Their native field names, such as `GrantedAccess`, `UniqueProcessId`, and
-`PebBaseAddress`, become the corresponding snake_case fields in the owned record.
-All three fixed-size queries validate the returned length before returning data.
+Compare directly: `data.process_account.account_name == "willi"`.
 
-### Enabled primary-token privileges
+- Identifies the running account via `TokenUser`, not `TokenOwner` or a thread impersonation token. Original requesting/creator identity requires creation-time telemetry such as Security Event 4688.
+- Uses a pointer-aligned stack buffer sized for `TOKEN_USER + SECURITY_MAX_SID_SIZE`; validates returned length, SID pointer/alignment, and complete SID span.
+- `ConvertSidToStringSidW` output is copied and released with `LocalFree`.
+- `LookupAccountSidW` uses sizing/data calls with bounded name buffers. Either lookup failing preserves SID and leaves both names empty; optional reporting follows `print_errors`. Lookup can contact domain controllers; no cache is retained.
+- Names convert from UTF-16 to UTF-8 `String`. Invalid UTF-16 returns `InvalidData` without replacement characters. Token, conversion, malformed-data, and fallible-allocation failures remain errors.
+- The helper closes its separate token on every owned return path; no process-memory read is needed.
 
-The privilege helper opens the process's primary token with `TOKEN_QUERY`.
-It includes entries with `SE_PRIVILEGE_ENABLED` and excludes entries with
-`SE_PRIVILEGE_REMOVED`. Default-enabled or previously-used flags alone do not
-qualify an entry. See Microsoft's [privilege attributes](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_privileges).
+### ProcessParameters
 
-The helper validates the variable-length token buffer and privilege count before
-reading entries. It uses an aligned `Vec<u32>` and makes at most three data-query
-attempts when the required size grows. It resolves enabled privilege LUIDs into
-local names with [LookupPrivilegeNameW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-lookupprivilegenamew),
-such as `SeChangeNotifyPrivilege`.
+`helpers::ProcessParameters` owns `current_directory: PathBuf` and `command_line: OsString`, moved into `ProcessData`. Both preserve Windows UTF-16, including unpaired surrogates.
 
-Names are returned in native enumeration order. No enabled privileges produces
-`Ok(Vec::new())`; any name lookup failure returns `Err` instead of an incomplete
-list. The helper closes its separate token handle on every return path after
-taking ownership. It queries existing state without changing privileges or
-inspecting thread impersonation tokens.
+The helper selects native PEB64 or WoW64 PEB32 and reads the process-parameters pointer, bounded prefix, and strings:
 
-### Current directory and command line
-
-`helpers::query_process_parameters(handle, print_errors)` returns an owned
-`ProcessParameters` with `current_directory: PathBuf` and `command_line: OsString`.
-The collector moves these into the corresponding fields of `ProcessData`.
-These standard Windows types preserve UTF-16, including unpaired surrogate
-values, without a lossy conversion.
-
-The helper queries WoW64 state and selects PEB32 or native PEB64. It reads the
-PEB's process-parameters pointer, then a bounded prefix containing the current
-directory and command-line descriptors:
-
-| Target layout | PEB ProcessParameters offset | Prefix read | CurrentDirectory descriptor | CommandLine descriptor |
+| Target | PEB ProcessParameters offset | Prefix bytes | CurrentDirectory descriptor | CommandLine descriptor |
 | --- | --- | --- | --- | --- |
-| x64 | `0x20` | 128 bytes | `0x38` | `0x70` |
-| WoW64 x86 | `0x10` | 72 bytes | `0x24` | `0x40` |
+| x64 | `0x20` | 128 | `0x38` | `0x70` |
+| WoW64 x86 | `0x10` | 72 | `0x24` | `0x40` |
 
-The parameter block must have valid declared sizes and normalized pointers.
-Each string descriptor is checked for even UTF-16 lengths, length/capacity
-consistency, pointer alignment, and bounded address arithmetic. Reads must
-transfer every requested byte. String allocations are bounded by the native
-16-bit lengths, and empty strings remain empty owned values. Remote pointers
-are passed to the native reader, never dereferenced locally.
+Checks cover normalized pointers, declared block sizes, even UTF-16 lengths, length/capacity consistency, alignment, checked address arithmetic, and exact transfers. Native 16-bit string lengths bound allocations; empty strings stay empty.
 
-`current_directory` is the directory observed at collection time; a process can
-change it after startup. `command_line` preserves the full stored command line,
-including quoting and arguments. It is not split into an argument vector, and
-the target can modify it, so it does not prove the original startup arguments.
-The fields are read separately and can change between reads.
+These are mutable stored values observed at collection time. The current directory can change; the command line can be modified and does not prove original startup arguments.
 
-The layout follows the [native process-parameter definitions](https://github.com/winsiderss/phnt/blob/master/ntrtl.h),
-[WoW64 definitions](https://github.com/winsiderss/phnt/blob/master/ntwow64.h), and
-[Windows 11 x64 layout](https://www.vergiliusproject.com/kernels/x64/windows-11/24h2/_RTL_USER_PROCESS_PARAMETERS).
+### ProcessWindowData and WindowData
 
-### Counts of handles owned by the process
+`ProcessWindowData` is defined in `window_objects.rs` and re-exported by `data.rs`.
 
-`handle_objects::query_process_handle_type_counts(handle, print_errors)` returns an owned
-`std::collections::BTreeMap<String, usize>` containing a count for each object
-type present in the process's handle snapshot. Keys are native type names such as
-`File`, `Process`, `Thread`, and `Event`, sorted by name. Missing types have no map
-entry; use `counts.get("File").copied().unwrap_or(0)` when zero is needed.
-
-These counts describe handles owned by the target process. They are separate
-from `ObjectData::handle_count`, which counts references to the queried process
-object across the system. Each snapshot entry contributes one, even when several
-handles refer to the same object.
-
-The helper counts the snapshot's type indices and resolves them through the
-native object-type catalog. It queries neither the target handles individually
-nor object names. It requires `PROCESS_QUERY_INFORMATION` without
-`PROCESS_DUP_HANDLE` or `PROCESS_VM_READ`, and leaves the caller's handle open.
-The native layouts follow the [phnt process-handle definitions](https://github.com/winsiderss/phnt/blob/master/ntpsapi.h)
-and [object-type definitions](https://github.com/winsiderss/phnt/blob/master/ntobapi.h).
-
-Both native buffers use initialized pointer-aligned storage, fallible allocation,
-and at most eight query attempts when a buffer must grow. Returned lengths,
-entry counts, type indices, catalog record spans, and UTF-16 name pointers are
-validated before use. An unresolved type or malformed record returns `Err`
-without partial counts. A successful empty snapshot returns an empty map.
-
-For example, inside a function returning `std::io::Result<T>` with the existing
-test-build module declarations:
-
-```rust
-use crate::process_handle_tests::open_process;
-use crate::process_telemetry_tests::handle_objects::query_process_handle_type_counts;
-use std::os::windows::io::AsHandle;
-use windows_sys::Win32::System::Threading::PROCESS_QUERY_INFORMATION;
-
-let handle = open_process(std::process::id(), PROCESS_QUERY_INFORMATION, false)?;
-let counts = query_process_handle_type_counts(handle.as_handle(), false)?;
-
-for (type_name, count) in &counts
-{
-    println!("{type_name}: {count}");
-}
-```
-
-Counts describe the handles observed during the query. The target can open or
-close handles afterward; retaining the map does not retain those handles.
-
-### Process windows and visibility
-
-`window_objects::query_process_windows(handle, print_errors)` returns
-`ProcessWindowData`, also re-exported by `data.rs`. Complete collection stores it
-in `ProcessData::window_objects`.
-
-| Field | Type | Meaning |
+| Record.field | Type | Meaning |
 | --- | --- | --- |
-| `handle_count` | `usize` | Number of unique window handles in `windows`; always equals `windows.len()`. |
-| `invisible_count` | `usize` | Number of listed windows whose `is_visible` value is false. |
-| `windows` | `Vec<WindowData>` | Owned entries sorted by numeric handle, without duplicates. |
+| `ProcessWindowData.handle_count` | `usize` | Unique HWND count; equals `windows.len()`. |
+| `ProcessWindowData.invisible_count` | `usize` | Entries whose `is_visible` is false. |
+| `ProcessWindowData.windows` | `Vec<WindowData>` | Owned entries sorted by numeric handle and deduplicated. |
+| `WindowData.handle` | `usize` | Opaque numeric HWND snapshot. |
+| `WindowData.thread_id` | `u32` | Creating thread ID. |
+| `WindowData.is_visible` | `bool` | Result of `IsWindowVisible` when sampled. |
 
-Each `WindowData` contains:
+- Enumerates top-level windows, all descendants, then message-only windows/descendants. PID filtering includes target children beneath another process's parent; destroyed windows without queryable owners are skipped.
+- Scope is the collector thread's current desktop/window station/session. Empty success returns zero counts/empty vector; it does not establish absence on other desktops.
+- Invisible means `IsWindowVisible == 0`, including inherited hidden-parent state. Minimized, obscured, off-screen, or cloaked windows can still report visible.
+- Window creation/destruction, visibility, and HWND reuse can race. Message-window traversal cycles return `Interrupted` for retry; other failures return no partial data.
+- HWNDs are USER objects, separate from `handle_type_counts`. Never wrap them in `OwnedHandle` or call `CloseHandle`. Enumeration does not close, change, or message target windows.
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `handle` | `usize` | Opaque numeric `HWND`, without ownership or a validity guarantee after collection. |
-| `thread_id` | `u32` | Identifier of the thread that created the window. |
-| `is_visible` | `bool` | Whether `IsWindowVisible` returned nonzero when sampled. |
+## Privileges and kernel handles
 
-The helper enumerates desktop-app top-level windows and all their descendants,
-then message-only windows and their descendants. Every entry is filtered by
-the creator's process ID. Descendants are visited even when their parent belongs
-to another process. Windows destroyed before their owner can be queried are
-skipped. A successful query with no matching windows returns an empty list and
-zero counts.
+- Privileges include `SE_PRIVILEGE_ENABLED` and exclude `SE_PRIVILEGE_REMOVED`. Default-enabled/used flags alone do not qualify. Names come from `LookupPrivilegeNameW` in native order; no enabled entries yields an empty vector.
+- Privilege buffers are aligned `Vec<u32>`, validate lengths/counts, and allow at most three data-query attempts. Name resolution failure returns an error rather than a partial list; the separate token is closed.
+- Handle counting takes one native snapshot, counts type indices, and resolves names through the object-type catalog. It does not query individual handle names or require `PROCESS_DUP_HANDLE`.
+- Every snapshot entry counts, including duplicate references to one object. Missing map keys mean zero; use `counts.get("File").copied().unwrap_or(0)`.
+- Both handle/type buffers use initialized pointer-aligned storage, fallible reservation, and at most eight grow/query attempts. Validate counts, spans, indices, and UTF-16 pointers; unresolved types/malformed data return an error. Empty success returns an empty map.
 
-Enumeration covers the collector thread's current desktop, within its window
-station and session. It does not switch desktops or inspect other sessions, so
-an empty result does not prove that the process has no windows elsewhere.
-Window creation, destruction, visibility changes, and HWND reuse can race with
-collection. Detected message-window traversal cycles return `Interrupted` for
-the caller to retry; other enumeration failures return `Err` without a partial
-record.
+## Errors and snapshot limits
 
-`IsWindowVisible` checks `WS_VISIBLE` on the window and its ancestors. A child
-under a hidden parent counts as invisible even when its own `WS_VISIBLE` bit is
-set. Obscured, minimized, off-screen, or DWM-cloaked windows can still report
-visible; this is a visibility-style snapshot, not a screen-exposure check.
-Message-only windows are included even though they have no visible surface.
+[ErrorHandle](../../../ErrorHandle/README.md) preserves native failures. `print_errors = false` suppresses reporting without changing results.
 
-Window handles are USER objects and are counted separately from the kernel
-object-type map in `handle_type_counts`. This helper does not duplicate, close,
-show, hide, or send messages to the target's windows. Stored HWND values must
-never be wrapped in `OwnedHandle` or passed to `CloseHandle`.
-`PROCESS_QUERY_LIMITED_INFORMATION` or `PROCESS_QUERY_INFORMATION` is sufficient
-for the standalone helper; it needs no memory-read or handle-duplication access.
-
-```rust
-let window_data = &data.window_objects;
-println!("Window handles: {}, invisible: {}", window_data.handle_count, window_data.invisible_count);
-
-for window in &window_data.windows
-{
-    println!("HWND=0x{:X}, thread={}, visible={}", window.handle, window.thread_id, window.is_visible);
-}
-```
-
-The implementation follows Microsoft's [EnumWindows contract](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumwindows),
-[descendant enumeration](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumchildwindows),
-[message-only window lookup](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-findwindowexw),
-and [visibility semantics](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iswindowvisible).
-
-## Handle ownership and access
-
-Use [open_process](../../handle.rs) to obtain an `OwnedHandle`. Import
-`std::os::windows::io::AsHandle` and pass `handle.as_handle()` to the collector
-or helpers. They borrow the process handle and leave closing it to the caller.
-
-| Operation | Process access |
+| Failure | Result |
 | --- | --- |
-| Query object basic information | A valid object handle; process query access is not required. |
-| Query process basic information or protection | `PROCESS_QUERY_INFORMATION` or `PROCESS_QUERY_LIMITED_INFORMATION`. |
-| Query enabled privileges | Use `PROCESS_QUERY_INFORMATION`; the helper separately requests `TOKEN_QUERY` on the token. |
-| Count owned handles by object type | `PROCESS_QUERY_INFORMATION`. |
-| Read current directory and command line | Query access plus `PROCESS_VM_READ`. |
-| Enumerate process windows on the current desktop | `PROCESS_QUERY_LIMITED_INFORMATION` or `PROCESS_QUERY_INFORMATION`. |
-| Collect all seven results | `PROCESS_QUERY_INFORMATION \| PROCESS_VM_READ`. |
+| Native object/process/token query | Typed `NtStatusError` with original NTSTATUS/mapped Win32 code. |
+| Native export resolution, privilege-name or SID conversion failure | Win32-backed `io::Error`. |
+| Invalid lengths/records/SID spans/name UTF-16/parameters/addresses, unresolved handle types, missing successful token handle | `InvalidData` |
+| Fallible buffer reservation | `OutOfMemory` |
+| Successful short parameter read | `UnexpectedEof` |
+| Exhausted native buffer retries | Last native buffer-size failure. |
+| Account-name lookup | Success with SID and both names empty; optional error reporting. |
+| Window API failure | Win32 error, or `Other` when enumeration fails without a code. |
+| Message-window traversal cycle | `Interrupted`; retry. |
 
-The [native token-open contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntopenprocesstoken)
-specifies `PROCESS_QUERY_INFORMATION`. Complete collection also needs that right
-for the handle-type snapshot; `PROCESS_QUERY_LIMITED_INFORMATION` alone is
-insufficient. Individual basic-information and protection queries can still use
-limited query access.
+Queries/reads are separate, not an atomic snapshot. Counts, tokens, IDs, PEB fields, and windows can change; retained metadata keeps neither target resources nor address/identifier validity alive.
 
-Parameter collection additionally requires `PROCESS_VM_READ` for the PEB field,
-parameter prefix, and string reads. Query-only access is insufficient for a
-complete record. `PROCESS_VM_READ` alone does not grant process query access.
-Windows can deny process, memory, or token access independently.
+## Example and verification
 
-## Example: collect and retain current-process metadata
-
-This example uses the existing test-only module names. Add it as a test in
-[src/main.rs](../../../main.rs), then run the command below.
+Optional test for [src/main.rs](../../../main.rs), using its existing test-only module declarations:
 
 ```rust
 #[test]
 fn inspect_generic_process() -> std::io::Result<()>
 {
     use crate::process_handle_tests::open_process;
-    use crate::process_telemetry_tests::{collect_process_data, ProcessData};
+    use crate::process_telemetry_tests::collect_process_data;
     use std::os::windows::io::AsHandle;
     use windows_sys::Win32::System::Threading::{PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
 
     let process_id = std::process::id();
-    let print_errors = false;
-    let handle = open_process(process_id, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, print_errors)?;
-    let data = collect_process_data(handle.as_handle(), print_errors)?;
+    let handle = open_process(process_id, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false)?;
+    let data = collect_process_data(handle.as_handle(), false)?;
     drop(handle);
 
     assert_eq!(data.process.process_id, process_id as usize);
-    println!("PID={}, parent PID={}, PEB=0x{:X}", data.process.process_id, data.process.parent_process_id, data.process.peb_base_address);
-    println!("Granted access=0x{:08X}, object handles={}", data.object.granted_access, data.object.handle_count);
-    println!("Protection=0x{:02X}, type={}, audit={}, signer={}", data.protection.level, data.protection.protection_type, data.protection.audit, data.protection.signer);
-    println!("Current directory: {}", data.current_directory.display());
-    println!("Command line: {:?}", data.command_line);
-    println!("Window handles: {}, invisible: {}", data.window_objects.handle_count, data.window_objects.invisible_count);
-
-    for privilege in &data.enabled_privileges
-    {
-        println!("Enabled privilege: {privilege}");
-    }
-
-    for (type_name, count) in &data.handle_type_counts
-    {
-        println!("Handle type {type_name}: {count}");
-    }
-
-    let records: Vec<ProcessData> = vec![data];
-    assert_eq!(records.len(), 1);
-
+    println!("{data:#?}");
     Ok(())
 }
 ```
 
-```powershell
-cargo test inspect_generic_process -- --nocapture
-```
+`cargo test process_account -- --nocapture` runs the existing three account tests: independent Win32 SID comparison, denied query access, and full collection/owned retention. They print the current test account. Unresolvable names are not simulated. Full collection needs desktop enumeration access; current-process access does not require elevation.
 
-For a single query, import its function from
-`crate::process_telemetry_tests::helpers` and call it while the process handle
-is still open:
+After adding the optional example, `cargo test inspect_generic_process -- --nocapture` prints every field. `cargo check --tests` checks compilation. Manually exercise window ownership, nested children, message-only windows, hidden-parent inheritance, and PID filtering.
 
-```rust
-use crate::process_telemetry_tests::helpers::query_process_protection;
+## References
 
-let protection = query_process_protection(handle.as_handle(), print_errors)?;
-```
+[Object queries](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryobject), [process queries](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess), [native token access](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntopenprocesstoken), [token queries](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryinformationtoken), [SID conversion](https://learn.microsoft.com/en-us/windows/win32/api/sddl/nf-sddl-convertsidtostringsidw), [account lookup](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-lookupaccountsidw), [Event 4688](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4688).
 
-## Errors and reporting
+[Privilege attributes](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_privileges), [privilege names](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-lookupprivilegenamew), [process/handle layouts](https://github.com/winsiderss/phnt/blob/master/ntpsapi.h), [object types](https://github.com/winsiderss/phnt/blob/master/ntobapi.h), [process parameters](https://github.com/winsiderss/phnt/blob/master/ntrtl.h), [WoW64 layouts](https://github.com/winsiderss/phnt/blob/master/ntwow64.h), [x64 parameters](https://www.vergiliusproject.com/kernels/x64/windows-11/24h2/_RTL_USER_PROCESS_PARAMETERS).
 
-All public functions return `std::io::Result`. The `print_errors` argument
-controls reporting through [ErrorHandle](../../../ErrorHandle/mod.rs):
-
-- `true` writes failures to stderr.
-- `false` suppresses error output while preserving the returned error.
-- Successful queries return data without printing it.
-
-| Failure source | Returned error |
-| --- | --- |
-| Native process, object, or token API | `io::Error` containing `crate::error_handle::NtStatusError`, preserving `status` and `win32_code`. |
-| Unexpected lengths, invalid privilege/handle/type records, unresolved handle types, or a missing successful token handle | `io::ErrorKind::InvalidData`. |
-| Fallible query/name buffer allocation | `io::ErrorKind::OutOfMemory`. |
-| Privilege name lookup | Win32-backed `io::Error` retaining its raw error code. |
-| Parameter API export resolution | Win32-backed loader error. |
-| Successful parameter memory read with an incomplete transfer | `io::ErrorKind::UnexpectedEof`. |
-| Window process-ID lookup or enumeration failure | Win32-backed `io::Error` retaining its raw error code; `Other` if enumeration fails without a code. |
-| Detected message-window traversal cycle | `io::ErrorKind::Interrupted`; retry the query. |
-
-For native failures, inspect `error.get_ref()` and downcast to
-`crate::error_handle::NtStatusError`. The original NTSTATUS is in that payload,
-not `raw_os_error()`. If the token buffer keeps growing beyond three attempts,
-the helper returns a native `STATUS_BUFFER_TOO_SMALL` error.
-Handle/type buffer retries are limited to eight attempts; exhausting them returns
-the last native buffer-size status. Invalid parameter lengths, string descriptors,
-addresses, and unnormalized parameter blocks return `InvalidData`.
-
-## Snapshot limits
-
-Collection uses separate queries, so the record is not an atomic snapshot.
-Counts, token privileges, and process state can change during or after collection.
-Keeping a record does not keep the target process or its remote memory alive.
-A stored PID, parent PID, address, or HWND does not guarantee that a later
-operation still refers to the same process, memory mapping, or window.
-
-## Verification
-
-Compile the Generic components through the existing test-build declarations:
-
-```powershell
-cargo check --tests
-```
-
-The Generic folder currently contains no automated tests. This command checks
-compilation without executing the helpers. Add the `inspect_generic_process`
-example above to exercise complete collection, including handle-type counts,
-through the test runner. Exercise window enumeration with known top-level,
-child, nested-child, and message-only windows, then hide a parent to check
-inherited visibility and query another process to check PID filtering.
-Current-process inspection with the required query
-access does not require administrator permissions.
+[EnumWindows](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumwindows), [EnumChildWindows](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumchildwindows), [FindWindowExW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-findwindowexw), [visibility](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iswindowvisible).

@@ -15,10 +15,10 @@ pub mod helpers;
 #[path = "window_objects.rs"]
 pub mod window_objects;
 
-pub use helpers::ProcessProtection;
+pub use helpers::{ProcessAccount, ProcessProtection};
 pub use window_objects::ProcessWindowData;
 use handle_objects::query_process_handle_type_counts;
-use helpers::{query_enabled_process_privileges, query_object_basic_information, query_process_basic_information, query_process_parameters, query_process_protection};
+use helpers::{query_enabled_process_privileges, query_object_basic_information, query_process_account, query_process_basic_information, query_process_parameters, query_process_protection};
 use window_objects::query_process_windows;
 
 /// Owned native object information, retaining reserved values without interpreting them.
@@ -46,7 +46,7 @@ pub struct ProcessBasicData
 }
 
 
-/// An owned record containing all seven query results, suitable for retaining after the handle closes.
+/// The central owned record for all eight Generic process queries, suitable for retaining after the handle closes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessData
 {
@@ -54,6 +54,7 @@ pub struct ProcessData
     pub process: ProcessBasicData,
     pub protection: ProcessProtection,
     pub enabled_privileges: Vec<String>,
+    pub process_account: ProcessAccount,
     pub handle_type_counts: BTreeMap<String, usize>,
     pub current_directory: PathBuf,
     pub command_line: OsString,
@@ -61,13 +62,14 @@ pub struct ProcessData
 }
 
 
-/// Collects all seven helper results from a borrowed process handle with PROCESS_QUERY_INFORMATION and PROCESS_VM_READ; returns one owned record or the first failure, with print_errors controlling reporting.
+/// Collects all eight Generic helper results from a borrowed process handle with PROCESS_QUERY_INFORMATION and PROCESS_VM_READ; returns one owned record or the first failure, with print_errors controlling reporting.
 pub fn collect_process_data(handle: BorrowedHandle<'_>, print_errors: bool) -> io::Result<ProcessData>
 {
     let object = query_object_basic_information(handle, print_errors)?;
     let process = query_process_basic_information(handle, print_errors)?;
     let protection = query_process_protection(handle, print_errors)?;
     let enabled_privileges = query_enabled_process_privileges(handle, print_errors)?;
+    let process_account = query_process_account(handle, print_errors)?;
     let handle_type_counts = query_process_handle_type_counts(handle, print_errors)?;
     let parameters = query_process_parameters(handle, print_errors)?;
     let window_objects = query_process_windows(handle, print_errors)?;
@@ -93,6 +95,7 @@ pub fn collect_process_data(handle: BorrowedHandle<'_>, print_errors: bool) -> i
         },
         protection,
         enabled_privileges,
+        process_account,
         handle_type_counts,
         current_directory: parameters.current_directory,
         command_line: parameters.command_line,
