@@ -343,6 +343,7 @@ fn read_image_base_address(handle: BorrowedHandle<'_>, peb_base_address: usize, 
     {
         let error = io::Error::new(io::ErrorKind::InvalidData, "The PEB image address field overflows the address range.");
         let _ = error_handle::handle_std_error(&error, "Reading PEB ImageBaseAddress", print_errors);
+        
         return Err(error);
     };
 
@@ -366,12 +367,13 @@ fn read_image_base_address(handle: BorrowedHandle<'_>, peb_base_address: usize, 
 
 /// Reads exactly the supplied buffer length from a remote address, checking range arithmetic and native transfer counts; reports failures according to print_errors.
 /// SAFETY: The borrowed process handle remains live, the mutable slice provides a writable buffer of the requested length, and remote addresses are passed to NtReadVirtualMemory without local dereferencing.
-fn read_process_bytes(handle: BorrowedHandle<'_>, address: usize, bytes: &mut [u8], context: &str, print_errors: bool) -> io::Result<()>
+pub(crate) fn read_process_bytes(handle: BorrowedHandle<'_>, address: usize, bytes: &mut [u8], context: &str, print_errors: bool) -> io::Result<()>
 {
     if address.checked_add(bytes.len()).is_none()
     {
         let error = io::Error::new(io::ErrorKind::InvalidData, "The remote memory read overflows the address range.");
         let _ = error_handle::handle_std_error(&error, context, print_errors);
+
         return Err(error);
     }
 
@@ -392,6 +394,7 @@ fn read_process_bytes(handle: BorrowedHandle<'_>, address: usize, bytes: &mut [u
     {
         let error = io::Error::new(io::ErrorKind::UnexpectedEof, format!("The remote memory read returned {bytes_read} bytes; expected {}.", bytes.len()));
         let _ = error_handle::handle_std_error(&error, context, print_errors);
+
         return Err(error);
     }
 

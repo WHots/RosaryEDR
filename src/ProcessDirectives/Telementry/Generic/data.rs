@@ -18,7 +18,7 @@ pub mod window_objects;
 pub use helpers::{ProcessAccount, ProcessProtection};
 pub use window_objects::ProcessWindowData;
 use handle_objects::query_process_handle_type_counts;
-use helpers::{query_enabled_process_privileges, query_object_basic_information, query_process_account, query_process_basic_information, query_process_parameters, query_process_protection};
+use helpers::{is_process_elevated, query_enabled_process_privileges, query_object_basic_information, query_process_account, query_process_basic_information, query_process_parameters, query_process_protection};
 use window_objects::query_process_windows;
 
 /// Owned native object information, retaining reserved values without interpreting them.
@@ -46,13 +46,14 @@ pub struct ProcessBasicData
 }
 
 
-/// The central owned record for all eight Generic process queries, suitable for retaining after the handle closes.
+/// The central owned record for all nine Generic process queries, suitable for retaining after the handle closes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessData
 {
     pub object: ObjectData,
     pub process: ProcessBasicData,
     pub protection: ProcessProtection,
+    pub is_elevated: bool,
     pub enabled_privileges: Vec<String>,
     pub process_account: ProcessAccount,
     pub handle_type_counts: BTreeMap<String, usize>,
@@ -62,12 +63,13 @@ pub struct ProcessData
 }
 
 
-/// Collects all eight Generic helper results from a borrowed process handle with PROCESS_QUERY_INFORMATION and PROCESS_VM_READ; returns one owned record or the first failure, with print_errors controlling reporting.
+/// Collects nine Generic helper results with PROCESS_QUERY_INFORMATION and PROCESS_VM_READ; elevation failures become false, other failures return the first error, and print_errors controls reporting.
 pub fn collect_process_data(handle: BorrowedHandle<'_>, print_errors: bool) -> io::Result<ProcessData>
 {
     let object = query_object_basic_information(handle, print_errors)?;
     let process = query_process_basic_information(handle, print_errors)?;
     let protection = query_process_protection(handle, print_errors)?;
+    let is_elevated = is_process_elevated(handle, print_errors);
     let enabled_privileges = query_enabled_process_privileges(handle, print_errors)?;
     let process_account = query_process_account(handle, print_errors)?;
     let handle_type_counts = query_process_handle_type_counts(handle, print_errors)?;
@@ -94,6 +96,7 @@ pub fn collect_process_data(handle: BorrowedHandle<'_>, print_errors: bool) -> i
             parent_process_id: process.InheritedFromUniqueProcessId,
         },
         protection,
+        is_elevated,
         enabled_privileges,
         process_account,
         handle_type_counts,

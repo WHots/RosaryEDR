@@ -92,6 +92,7 @@ pub fn query_process_windows(handle: BorrowedHandle<'_>, print_errors: bool) -> 
             {
                 SetLastError(0);
                 let window = FindWindowExW(HWND_MESSAGE, previous, null(), null());
+                
                 (window, GetLastError())
             };
 

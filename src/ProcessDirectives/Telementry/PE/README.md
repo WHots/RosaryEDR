@@ -28,6 +28,8 @@ Process queries take `handle: BorrowedHandle<'_>` and `print_errors: bool`. Head
 - Local signature matching: no process access.
 - Use [open_process](../../handle.rs), import `AsHandle`, and borrow with `handle.as_handle()`. Helpers never close the caller's handle.
 
+`helpers.rs::read_process_bytes` is crate-visible for reuse by the [Memory IAT scanner](../README.md#advanced-memory-iat-scanner). It checks address arithmetic, reads into the supplied initialized slice with cached `NtReadVirtualMemory`, and requires the exact requested transfer count. Callers apply their own image/scan bounds.
+
 ## Returned records
 
 `ProcessPeAddress`, `ProcessOptionalHeader`, and `ProcessSection` support `Debug, Clone, Copy, PartialEq, Eq`. Numeric metadata can outlive the handle; it retains no remote memory.

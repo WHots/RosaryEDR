@@ -1,33 +1,34 @@
 # Generic process telemetry
 
-[data.rs](data.rs) centralizes eight queries into owned `ProcessData`. Query individual helpers when only part of the metadata is needed. Windows x64; current integration is [test-only](../README.md#current-integration).
+[data.rs](data.rs) centralizes nine queries into owned `ProcessData`. Query individual helpers when only part of the metadata is needed. Windows x64; current integration is [test-only](../README.md#current-integration).
 
 | File | Responsibility |
 | --- | --- |
 | [data.rs](data.rs) | Collector, `ObjectData`, `ProcessBasicData`, `ProcessData`; re-exports `ProcessProtection`, `ProcessAccount`, `ProcessWindowData`. |
-| [helpers.rs](helpers.rs) | Object/process metadata, protection, privileges, account, parameters. |
+| [helpers.rs](helpers.rs) | Object/process metadata, protection, elevation, privileges, account, parameters. |
 | [handle_objects.rs](handle_objects.rs) | Handle snapshots and per-type counts. |
 | [window_objects.rs](window_objects.rs) | Desktop window enumeration and visibility. |
 
 ## API and access
 
-All functions take `handle: BorrowedHandle<'_>, print_errors: bool` and return `io::Result<T>`. Borrow with `handle.as_handle()`; the caller owns/closes the process handle. `print_errors` enables stderr diagnostics, not automatic data printing.
+All functions take `handle: BorrowedHandle<'_>, print_errors: bool` and return `io::Result<T>`, except `is_process_elevated`, which returns a plain `bool`. Borrow with `handle.as_handle()`; the caller owns/closes the process handle. `print_errors` enables stderr diagnostics, not automatic data printing.
 
 Access shorthand: query = `PROCESS_QUERY_INFORMATION`; limited = `PROCESS_QUERY_LIMITED_INFORMATION`; read = `PROCESS_VM_READ`. Token queries separately open an owned token with `TOKEN_QUERY`.
 
 | Function | T | Access | Native operation |
 | --- | --- | --- | --- |
-| `collect_process_data` | `ProcessData` | query + read | Runs the eight helpers below in table order. |
+| `collect_process_data` | `ProcessData` | query + read | Runs the nine helpers below in table order. |
 | `helpers::query_object_basic_information` | `PUBLIC_OBJECT_BASIC_INFORMATION` | Valid object handle | `NtQueryObject(ObjectBasicInformation)` |
 | `helpers::query_process_basic_information` | `PROCESS_BASIC_INFORMATION` | query or limited | `NtQueryInformationProcess(ProcessBasicInformation)` |
 | `helpers::query_process_protection` | `ProcessProtection` | query or limited | `NtQueryInformationProcess(ProcessProtectionInformation)` |
+| `helpers::is_process_elevated` | `bool` directly | query | `NtOpenProcessToken`, `NtQueryInformationToken(TokenElevation)` |
 | `helpers::query_enabled_process_privileges` | `Vec<String>` | query | `NtOpenProcessToken`, `NtQueryInformationToken(TokenPrivileges)` |
 | `helpers::query_process_account` | `ProcessAccount` | query | `TokenUser`, SID conversion, account lookup |
 | `handle_objects::query_process_handle_type_counts` | `BTreeMap<String, usize>` | query | `ProcessHandleInformation`, `NtQueryObject(ObjectTypesInformation)` |
 | `helpers::query_process_parameters` | `ProcessParameters` | query or limited, plus read | Native/WoW64 PEB selection, `NtReadVirtualMemory` |
 | `window_objects::query_process_windows` | `ProcessWindowData` | query or limited | PID-filtered top-level/child/message-only enumeration |
 
-The collector returns the first error unchanged, with no partial record. Account-name lookup alone is optional: SID plus empty names is successful. Basic native object/process structures are copied into the corresponding owned snake_case fields; fixed-size queries validate returned lengths.
+The collector returns the first error unchanged, with no partial record, except that elevation-query failures produce `false`. Account-name lookup is optional: SID plus empty names is successful. Basic native object/process structures are copied into the corresponding owned snake_case fields; fixed-size queries validate returned lengths.
 
 ## Returned records
 
@@ -40,6 +41,7 @@ Records own their data and contain no owned handles or borrowed remote pointers.
 | `object` | `ObjectData` | Queried object/handle metadata. |
 | `process` | `ProcessBasicData` | Native process metadata. |
 | `protection` | `ProcessProtection` | Raw/decoded process protection. |
+| `is_elevated` | `bool` | True when the primary token is elevated; false when unelevated or the elevation query fails. |
 | `enabled_privileges` | `Vec<String>` | Enabled primary-token privilege names. |
 | `process_account` | `ProcessAccount` | Primary-token SID and resolved name strings. |
 | `handle_type_counts` | `BTreeMap<String, usize>` | Owned-handle counts by native type name, sorted by name. |
@@ -47,7 +49,15 @@ Records own their data and contain no owned handles or borrowed remote pointers.
 | `command_line` | `OsString` | Full stored command line, including quoting/arguments. |
 | `window_objects` | `ProcessWindowData` | Process-owned windows on the collector's current desktop. |
 
-Eight queries fill nine fields: the parameter query supplies both path and command line.
+Nine queries fill ten fields: the parameter query supplies both path and command line.
+
+### Process elevation
+
+`helpers::is_process_elevated(handle: BorrowedHandle<'_>, print_errors: bool) -> bool` reads the primary token's `TOKEN_ELEVATION.TokenIsElevated` through native token APIs. Nonzero returns `true`; zero returns `false`. A process launched unelevated by an Administrators-group member returns `false`.
+
+The helper requests `TOKEN_QUERY`, uses a fixed-size aligned stack buffer, validates the returned length, and automatically closes its owned token. No process-memory read is required. It checks the primary token rather than thread impersonation or account group membership.
+
+Native query failures, missing successful token handles, and malformed lengths return `false`; `print_errors` controls diagnostics through `ErrorHandle`. Consequently, `false` can also mean the elevation state could not be read. This fallback also applies to `ProcessData.is_elevated`.
 
 ### ObjectData
 
@@ -152,6 +162,8 @@ These are mutable stored values observed at collection time. The current directo
 
 [ErrorHandle](../../../ErrorHandle/README.md) preserves native failures. `print_errors = false` suppresses reporting without changing results.
 
+The boolean elevation helper reports through the same handlers but returns `false` for every failure instead of returning an error. The table below describes the other queries.
+
 | Failure | Result |
 | --- | --- |
 | Native object/process/token query | Typed `NtStatusError` with original NTSTATUS/mapped Win32 code. |
@@ -192,9 +204,13 @@ fn inspect_generic_process() -> std::io::Result<()>
 
 `cargo test process_account -- --nocapture` runs the existing three account tests: independent Win32 SID comparison, denied query access, and full collection/owned retention. They print the current test account. Unresolvable names are not simulated. Full collection needs desktop enumeration access; current-process access does not require elevation.
 
+`cargo test process_elevation` compares the helper with Win32 `GetTokenInformation(TokenElevation)` for the current process and checks that a process handle without query access returns `false`. Run from both ordinary and elevated terminals to exercise both token states; the tests do not request elevation themselves.
+
 After adding the optional example, `cargo test inspect_generic_process -- --nocapture` prints every field. `cargo check --tests` checks compilation. Manually exercise window ownership, nested children, message-only windows, hidden-parent inheritance, and PID filtering.
 
 ## References
+
+[Token elevation flag](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_elevation).
 
 [Object queries](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryobject), [process queries](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess), [native token access](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntopenprocesstoken), [token queries](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryinformationtoken), [SID conversion](https://learn.microsoft.com/en-us/windows/win32/api/sddl/nf-sddl-convertsidtostringsidw), [account lookup](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-lookupaccountsidw), [Event 4688](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4688).
 

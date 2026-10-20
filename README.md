@@ -1,6 +1,6 @@
 # RosaryEDR
 
-Windows x64 Rust tools for defensive security research. The executable monitors new process starts through ETW; process-handle, import, Generic, and PE components currently compile only in test builds.
+Windows x64 Rust tools for defensive security research. The executable monitors new process starts through ETW; process-handle, import, Generic, PE, and Memory components currently compile only in test builds.
 
 ## Build and verify
 
@@ -33,8 +33,11 @@ Read this index, then only the relevant component guide. API contracts, returned
 | Process handles | [handle.rs](src/ProcessDirectives/handle.rs) | See below. |
 | Native imports | [imports.rs](src/ProcessDirectives/imports.rs) | See below. |
 | Telemetry | [Telementry/](src/ProcessDirectives/Telementry/README.md) | [Generic records](src/ProcessDirectives/Telementry/Generic/README.md), [PE metadata](src/ProcessDirectives/Telementry/PE/README.md) |
+| Advanced memory | [data.rs](src/ProcessDirectives/Telementry/Advanced/Memory/data.rs) | [Overview and compatibility](src/ProcessDirectives/Telementry/Advanced/Memory/README.md); [IAT scanner API](src/ProcessDirectives/Telementry/README.md#advanced-memory-iat-scanner) returns counts, IAT-slot VA/RVA/optional file offsets, and unresolved imports. |
 
 `Telementry` is the existing directory spelling. Source style and change requirements are in [AGENTS.md](AGENTS.md).
+
+Generic collection includes `ProcessData.is_elevated`. The standalone `helpers::is_process_elevated(handle, print_errors)` returns a plain `bool` from the primary token: true when elevated, false when unelevated or the query fails. See [Generic telemetry](src/ProcessDirectives/Telementry/Generic/README.md#process-elevation) for access requirements and diagnostics.
 
 ## Runtime
 
@@ -44,7 +47,7 @@ Read this index, then only the relevant component guide. API contracts, returned
 Process started: PID=1234 ParentPID=5678 Image=\\Device\\HarddiskVolume3\\Windows\\System32\\cmd.exe
 ```
 
-The provider supplies the image path; backslashes/control characters are escaped. Existing processes are not enumerated. Generic/PE collection is not wired into ETW callbacks.
+The provider supplies the image path; backslashes/control characters are escaped. Existing processes are not enumerated. Generic/PE/Memory collection is not wired into ETW callbacks.
 
 ## Process handles
 

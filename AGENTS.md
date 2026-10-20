@@ -19,6 +19,7 @@ This project targets Windows only. Do not add cross-platform guards - omit `#[cf
 - **Error handling:** `src/ErrorHandle/` — handles Rust errors, Win32 status/last-error codes, and NTSTATUS failures; maps stable Rust I/O kinds and 52 common NTSTATUS codes to descriptions, uses the ntdll message catalog for unlisted native statuses, and controls console error output with a boolean parameter. See `src/ErrorHandle/README.md` for handler selection, native error preservation, description lookup, examples, and verification.
 - **Build:** `cargo build` • **Run:** `cargo run` • **Test:** `cargo test`.
 - **Default build target:** `x86_64-pc-windows-msvc`, selected by `.cargo/config.toml`.
+- **Advanced memory telemetry:** `src/ProcessDirectives/Telementry/Advanced/Memory/` contains `helpers.rs`, `imports_diag.rs`, and `data.rs`. `data.rs` centralizes the memory modules; collection logic is not yet implemented.
 
 ## Baseline project security
 

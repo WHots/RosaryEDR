@@ -25,6 +25,11 @@ mod process_telemetry_tests;
 #[path = "ProcessDirectives/Telementry/PE/helpers.rs"]
 mod process_pe_tests;
 
+#[cfg(test)]
+#[allow(dead_code, reason = "Memory telemetry is available for standalone collection and is not wired into the ETW flow.")]
+#[path = "ProcessDirectives/Telementry/Advanced/Memory/data.rs"]
+mod process_memory_tests;
+
 
 
 fn main() -> ExitCode

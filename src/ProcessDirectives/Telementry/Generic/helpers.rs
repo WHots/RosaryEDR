@@ -12,7 +12,7 @@ use windows_sys::Wdk::Storage::FileSystem::{NtOpenProcessToken, NtQueryInformati
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation, ProcessProtectionInformation, ProcessWow64Information};
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, STATUS_BUFFER_TOO_SMALL};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows_sys::Win32::Security::{IsValidSid, LookupAccountSidW, LookupPrivilegeNameW, TokenPrivileges, TokenUser, LUID_AND_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_PRIVILEGE_ENABLED, SE_PRIVILEGE_REMOVED, SID, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER};
+use windows_sys::Win32::Security::{IsValidSid, LookupAccountSidW, LookupPrivilegeNameW, TokenElevation, TokenPrivileges, TokenUser, LUID_AND_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_PRIVILEGE_ENABLED, SE_PRIVILEGE_REMOVED, SID, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER};
 use windows_sys::Win32::System::Threading::{PEB, PROCESS_BASIC_INFORMATION, RTL_USER_PROCESS_PARAMETERS};
 use windows_sys::Win32::System::WindowsProgramming::PUBLIC_OBJECT_BASIC_INFORMATION;
 
@@ -139,6 +139,59 @@ pub fn query_process_protection(handle: BorrowedHandle<'_>, print_errors: bool) 
 }
 
 
+/// Returns true when a borrowed process's primary token is elevated; requires PROCESS_QUERY_INFORMATION and returns false on failure, with print_errors controlling diagnostics.
+/// SAFETY: Only a successfully opened token is owned and closed automatically; the initialized, aligned TOKEN_ELEVATION buffer stays writable during the query, and its returned length is checked.
+pub fn is_process_elevated(handle: BorrowedHandle<'_>, print_errors: bool) -> bool
+{
+    let mut token_handle = null_mut();
+    let status = unsafe
+    {
+        NtOpenProcessToken(handle.as_raw_handle(), TOKEN_QUERY, &mut token_handle)
+    };
+
+    if status < 0
+    {
+        let _ = error_handle::handle_ntstatus_error(status, "NtOpenProcessToken(TOKEN_QUERY) for elevation", print_errors);
+        return false;
+    }
+
+    if token_handle.is_null()
+    {
+        let error = io::Error::new(io::ErrorKind::InvalidData, "NtOpenProcessToken reported success without returning a token handle.");
+        let _ = error_handle::handle_std_error(&error, "Querying process elevation", print_errors);
+        return false;
+    }
+
+    let token = unsafe
+    {
+        OwnedHandle::from_raw_handle(token_handle)
+    };
+
+    let mut elevation = TOKEN_ELEVATION::default();
+    let size = size_of::<TOKEN_ELEVATION>() as u32;
+    let mut returned_length = 0;
+    let status = unsafe
+    {
+        NtQueryInformationToken(token.as_raw_handle(), TokenElevation, (&mut elevation as *mut TOKEN_ELEVATION).cast(), size, &mut returned_length)
+    };
+
+    if status < 0
+    {
+        let _ = error_handle::handle_ntstatus_error(status, "NtQueryInformationToken(TokenElevation)", print_errors);
+        return false;
+    }
+
+    if returned_length != size
+    {
+        let error = io::Error::new(io::ErrorKind::InvalidData, format!("Token elevation returned {returned_length} bytes; expected {size}."));
+        let _ = error_handle::handle_std_error(&error, "NtQueryInformationToken(TokenElevation)", print_errors);
+        return false;
+    }
+
+    elevation.TokenIsElevated != 0
+}
+
+
 /// Opens a borrowed process's primary token for querying and returns the names of its currently enabled privileges; optionally reports failures.
 /// SAFETY: Only a successfully opened token handle is owned, the u32 buffer satisfies native 32-bit alignment, and all writable buffer lengths are supplied accurately to NtQueryInformationToken. OwnedHandle closes the token on every return path.
 pub fn query_enabled_process_privileges(handle: BorrowedHandle<'_>, print_errors: bool) -> io::Result<Vec<String>>
@@ -262,6 +315,7 @@ pub fn query_process_account(handle: BorrowedHandle<'_>, print_errors: bool) -> 
 
     let mut buffer = [0_usize; (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
     let mut returned_length = 0;
+
     let status = unsafe
     {
         NtQueryInformationToken(token.as_raw_handle(), TokenUser, buffer.as_mut_ptr().cast(), size_of_val(&buffer) as u32, &mut returned_length)
@@ -446,6 +500,7 @@ pub fn query_process_parameters(handle: BorrowedHandle<'_>, print_errors: bool) 
     {
         let error = io::Error::new(io::ErrorKind::InvalidData, "Process WoW64 information has an invalid length or PEB32 address.");
         let _ = error_handle::handle_std_error(&error, "Querying process parameters", print_errors);
+        
         return Err(error);
     }
 
@@ -685,4 +740,61 @@ fn parse_enabled_privileges(buffer: &[u32], returned_length: u32, print_errors: 
     }
 
     Ok(enabled)
+}
+
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+    use crate::process_handle_tests::open_process;
+    use std::os::windows::io::AsHandle;
+    use windows_sys::Win32::Security::GetTokenInformation;
+    use windows_sys::Win32::System::Threading::{OpenProcessToken, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+
+
+    /// Compares native elevation detection with Win32 token information for the current process, whether elevated or unelevated.
+    /// SAFETY: The process and token handles remain owned during both queries; Win32 receives an initialized, aligned elevation buffer and writable length.
+    #[test]
+    fn process_elevation_matches_win32_token_information() -> io::Result<()>
+    {
+        let process = open_process(std::process::id(), PROCESS_QUERY_INFORMATION, false)?;
+        let mut token_handle = null_mut();
+        let opened = unsafe
+        {
+            OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token_handle)
+        };
+
+        assert_ne!(opened, 0, "OpenProcessToken failed: {}", io::Error::last_os_error());
+        assert!(!token_handle.is_null());
+
+        let token = unsafe
+        {
+            OwnedHandle::from_raw_handle(token_handle)
+        };
+
+        let mut elevation = TOKEN_ELEVATION::default();
+        let size = size_of::<TOKEN_ELEVATION>() as u32;
+        let mut returned_length = 0;
+        let queried = unsafe
+        {
+            GetTokenInformation(token.as_raw_handle(), TokenElevation, (&mut elevation as *mut TOKEN_ELEVATION).cast(), size, &mut returned_length)
+        };
+
+        assert_ne!(queried, 0, "GetTokenInformation failed: {}", io::Error::last_os_error());
+        assert_eq!(returned_length, size);
+        assert_eq!(is_process_elevated(process.as_handle(), false), elevation.TokenIsElevated != 0);
+        Ok(())
+    }
+
+
+    /// Confirms a process handle without query access returns false instead of reporting elevation.
+    #[test]
+    fn process_elevation_returns_false_without_query_access() -> io::Result<()>
+    {
+        let process = open_process(std::process::id(), PROCESS_VM_READ, false)?;
+
+        assert!(!is_process_elevated(process.as_handle(), false));
+        Ok(())
+    }
 }
