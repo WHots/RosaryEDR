@@ -1,6 +1,6 @@
 use crate::error_handle;
-use crate::process_imports::process_apis;
-use std::ffi::{c_void, OsString};
+use crate::process_memory_tests::helpers::read_process_bytes;
+use std::ffi::OsString;
 use std::io;
 use std::mem::{offset_of, size_of, size_of_val};
 use std::os::windows::ffi::OsStringExt;
@@ -531,8 +531,6 @@ pub fn query_process_parameters(handle: BorrowedHandle<'_>, print_errors: bool) 
         return Err(error);
     };
 
-    let apis = process_apis(print_errors)?;
-
     let read_bytes = |address: usize, bytes: &mut [u8], context: &str| -> io::Result<()>
     {
         if address == 0 || address.checked_add(bytes.len()).filter(|&end| !is_wow64 || end <= u32::MAX as usize + 1).is_none()
@@ -542,26 +540,7 @@ pub fn query_process_parameters(handle: BorrowedHandle<'_>, print_errors: bool) 
             return Err(error);
         }
 
-        let mut bytes_read = 0;
-
-        let status = unsafe
-        {
-            (apis.nt_read_virtual_memory)(handle.as_raw_handle(), address as *const c_void, bytes.as_mut_ptr().cast(), bytes.len(), &mut bytes_read)
-        };
-
-        if status < 0
-        {
-            return Err(error_handle::handle_ntstatus_error(status, context, print_errors));
-        }
-
-        if bytes_read != bytes.len()
-        {
-            let error = io::Error::new(io::ErrorKind::UnexpectedEof, format!("The process-parameters read returned {bytes_read} bytes; expected {}.", bytes.len()));
-            let _ = error_handle::handle_std_error(&error, context, print_errors);
-            return Err(error);
-        }
-
-        Ok(())
+        read_process_bytes(handle, address, bytes, context, print_errors)
     };
 
     let mut pointer = [0_u8; 8];

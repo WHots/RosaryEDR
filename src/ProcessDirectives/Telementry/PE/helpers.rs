@@ -1,8 +1,7 @@
 use crate::error_handle;
-use crate::process_imports::process_apis;
+pub(crate) use crate::process_memory_tests::helpers::read_process_bytes;
 use crate::process_telemetry_tests::helpers::query_process_basic_information;
 use signatures::{contains_signature, MZ_SIGNATURE, PE_SIGNATURE};
-use std::ffi::c_void;
 use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
@@ -39,15 +38,24 @@ pub struct ProcessPeAddress
 pub struct ProcessOptionalHeader
 {
     pub magic: u16,
+    pub entry_point_rva: u32,
     pub size_of_image: u32,
     pub size_of_headers: u32,
     pub section_alignment: u32,
 }
 
 
-/// Queries a borrowed process's appropriate PEB and verifies its reported main image's MZ/PE signatures; returns owned numeric addresses and optionally reports failures.
-/// SAFETY: The initialized pointer-sized WoW64 result remains writable during the native call; target PEB addresses are passed to a bounded native memory read and never dereferenced locally.
+/// Queries a borrowed process's native PEB, selects its native/WoW64 image, and verifies MZ/PE signatures; returns owned addresses and optionally reports failures.
 pub fn query_process_pe_address(handle: BorrowedHandle<'_>, print_errors: bool) -> io::Result<ProcessPeAddress>
+{
+    let process = query_process_basic_information(handle, print_errors)?;
+    query_process_pe_address_from_peb(handle, process.PebBaseAddress as usize, print_errors)
+}
+
+
+/// Reuses a native PEB address from the same process's Generic metadata, selecting PEB32 for WoW64 targets; returns checked main-image addresses and optionally reports failures.
+/// SAFETY: The initialized pointer-sized WoW64 result remains writable during the native call; supplied and queried PEB addresses are passed to bounded remote reads and never dereferenced locally.
+pub fn query_process_pe_address_from_peb(handle: BorrowedHandle<'_>, native_peb_base_address: usize, print_errors: bool) -> io::Result<ProcessPeAddress>
 {
     let mut wow64_peb = 0_usize;
     let mut returned_length = 0;
@@ -84,7 +92,7 @@ pub fn query_process_pe_address(handle: BorrowedHandle<'_>, print_errors: bool) 
     }
     else
     {
-        query_process_basic_information(handle, print_errors)?.PebBaseAddress as usize
+        native_peb_base_address
     };
 
     if peb_base_address == 0
@@ -171,7 +179,7 @@ pub fn query_process_image_file_header(handle: BorrowedHandle<'_>, image_base_ad
 }
 
 
-/// Returns a borrowed process image's common optional-header fields after checking its declared length, machine/magic pairing, sizes, alignment, and address bounds; print_errors controls failure reporting.
+/// Returns common optional-header fields including the declared entry RVA after checking length, machine/magic pairing, sizes, alignment, and address bounds; print_errors controls failure reporting.
 pub fn query_process_image_optional_header(handle: BorrowedHandle<'_>, image_base_address: usize, print_errors: bool) -> io::Result<ProcessOptionalHeader>
 {
     let nt_headers_address = validate_process_pe_image(handle, image_base_address, print_errors)?;
@@ -223,6 +231,7 @@ fn read_image_optional_header(handle: BorrowedHandle<'_>, image_base_address: us
     let header = ProcessOptionalHeader
     {
         magic,
+        entry_point_rva: u32::from_le_bytes([bytes[0x10], bytes[0x11], bytes[0x12], bytes[0x13]]),
         size_of_image: u32::from_le_bytes([bytes[0x38], bytes[0x39], bytes[0x3A], bytes[0x3B]]),
         size_of_headers: u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]),
         section_alignment: u32::from_le_bytes([bytes[0x20], bytes[0x21], bytes[0x22], bytes[0x23]]),
@@ -239,6 +248,14 @@ fn read_image_optional_header(handle: BorrowedHandle<'_>, image_base_address: us
     if !header.size_of_image.is_multiple_of(header.section_alignment)
     {
         let error = io::Error::new(io::ErrorKind::InvalidData, "SizeOfImage is not a multiple of SectionAlignment.");
+        let _ = error_handle::handle_std_error(&error, "Querying process optional header", print_errors);
+
+        return Err(error);
+    }
+
+    if header.entry_point_rva >= header.size_of_image
+    {
+        let error = io::Error::new(io::ErrorKind::InvalidData, "AddressOfEntryPoint lies outside SizeOfImage.");
         let _ = error_handle::handle_std_error(&error, "Querying process optional header", print_errors);
 
         return Err(error);
@@ -365,38 +382,51 @@ fn read_image_base_address(handle: BorrowedHandle<'_>, peb_base_address: usize, 
 }
 
 
-/// Reads exactly the supplied buffer length from a remote address, checking range arithmetic and native transfer counts; reports failures according to print_errors.
-/// SAFETY: The borrowed process handle remains live, the mutable slice provides a writable buffer of the requested length, and remote addresses are passed to NtReadVirtualMemory without local dereferencing.
-pub(crate) fn read_process_bytes(handle: BorrowedHandle<'_>, address: usize, bytes: &mut [u8], context: &str, print_errors: bool) -> io::Result<()>
+#[cfg(test)]
+mod tests
 {
-    if address.checked_add(bytes.len()).is_none()
-    {
-        let error = io::Error::new(io::ErrorKind::InvalidData, "The remote memory read overflows the address range.");
-        let _ = error_handle::handle_std_error(&error, context, print_errors);
+    use super::*;
+    use crate::process_handle_tests::open_process;
+    use std::os::windows::io::AsHandle;
+    use windows_sys::Win32::System::Threading::PROCESS_VM_READ;
 
-        return Err(error);
+
+    /// Reads the common entry RVA from both PE32/PE32+ optional headers, accepts absent entry points, and rejects RVAs outside the declared image.
+    #[test]
+    fn pe_optional_headers_validate_entry_point_rvas() -> io::Result<()>
+    {
+        let handle = open_process(std::process::id(), PROCESS_VM_READ, false)?;
+
+        for (machine, magic, optional_size) in [(IMAGE_FILE_MACHINE_I386, IMAGE_NT_OPTIONAL_HDR32_MAGIC, 224_u16), (IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC, 240_u16)]
+        {
+            let mut bytes = vec![0_u8; 0x400];
+            bytes[..2].copy_from_slice(b"MZ");
+            bytes[0x3C..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+            bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+            bytes[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+            bytes[0x86..0x88].copy_from_slice(&1_u16.to_le_bytes());
+            bytes[0x94..0x96].copy_from_slice(&optional_size.to_le_bytes());
+            bytes[0x96..0x98].copy_from_slice(&IMAGE_FILE_EXECUTABLE_IMAGE.to_le_bytes());
+            bytes[0x98..0x9A].copy_from_slice(&magic.to_le_bytes());
+            bytes[0xB8..0xBC].copy_from_slice(&0x1000_u32.to_le_bytes());
+            bytes[0xD0..0xD4].copy_from_slice(&0x3000_u32.to_le_bytes());
+            bytes[0xD4..0xD8].copy_from_slice(&0x400_u32.to_le_bytes());
+
+            for entry_point_rva in [0_u32, 0x1234, 0x2FFF]
+            {
+                bytes[0xA8..0xAC].copy_from_slice(&entry_point_rva.to_le_bytes());
+                let header = query_process_image_optional_header(handle.as_handle(), bytes.as_ptr() as usize, false)?;
+                assert_eq!(header.entry_point_rva, entry_point_rva);
+                assert_eq!(header.magic, magic);
+            }
+
+            for entry_point_rva in [0x3000_u32, u32::MAX]
+            {
+                bytes[0xA8..0xAC].copy_from_slice(&entry_point_rva.to_le_bytes());
+                assert_eq!(query_process_image_optional_header(handle.as_handle(), bytes.as_ptr() as usize, false).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+        }
+
+        Ok(())
     }
-
-    let mut bytes_read = 0;
-    let apis = process_apis(print_errors)?;
-
-    let status = unsafe
-    {
-        (apis.nt_read_virtual_memory)(handle.as_raw_handle(), address as *const c_void, bytes.as_mut_ptr().cast(), bytes.len(), &mut bytes_read)
-    };
-
-    if status < 0
-    {
-        return Err(error_handle::handle_ntstatus_error(status, context, print_errors));
-    }
-
-    if bytes_read != bytes.len()
-    {
-        let error = io::Error::new(io::ErrorKind::UnexpectedEof, format!("The remote memory read returned {bytes_read} bytes; expected {}.", bytes.len()));
-        let _ = error_handle::handle_std_error(&error, context, print_errors);
-
-        return Err(error);
-    }
-
-    Ok(())
 }

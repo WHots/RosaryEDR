@@ -1,6 +1,6 @@
 # RosaryEDR
 
-Windows x64 Rust tools for defensive security research. The executable monitors new process starts through ETW; process-handle, import, Generic, PE, and Memory components currently compile only in test builds.
+Windows x64 Rust tools for defensive security research. The executable monitors new process starts through ETW; process-handle, import, Generic, PE, Memory, and Signatures components currently compile only in test builds.
 
 ## Build and verify
 
@@ -33,7 +33,8 @@ Read this index, then only the relevant component guide. API contracts, returned
 | Process handles | [handle.rs](src/ProcessDirectives/handle.rs) | See below. |
 | Native imports | [imports.rs](src/ProcessDirectives/imports.rs) | See below. |
 | Telemetry | [Telementry/](src/ProcessDirectives/Telementry/README.md) | [Generic records](src/ProcessDirectives/Telementry/Generic/README.md), [PE metadata](src/ProcessDirectives/Telementry/PE/README.md) |
-| Advanced memory | [data.rs](src/ProcessDirectives/Telementry/Advanced/Memory/data.rs) | [Overview and compatibility](src/ProcessDirectives/Telementry/Advanced/Memory/README.md); [IAT scanner API](src/ProcessDirectives/Telementry/README.md#advanced-memory-iat-scanner) returns counts, IAT-slot VA/RVA/optional file offsets, and unresolved imports. |
+| Advanced memory | [data.rs](src/ProcessDirectives/Telementry/Advanced/Memory/data.rs) | [Full region map, access classifications, selection, and shared readers](src/ProcessDirectives/Telementry/Advanced/Memory/README.md); [consts.rs](src/ProcessDirectives/Telementry/Advanced/Memory/consts.rs) configures streaming read/buffer limits. `MemoryData.regions` supplies ranges to consumers. [IAT](src/ProcessDirectives/Telementry/Advanced/Memory/IAT/data.rs) consumes its image metadata. |
+| Advanced signatures | [data.rs](src/ProcessDirectives/Telementry/Advanced/Signatures/data.rs) | [Reusable generic byte-pattern lists](src/ProcessDirectives/Telementry/Advanced/Signatures/README.md) compare exact/masked arrays against local buffers or caller-selected memory regions. Optional IDA/x64dbg text normalizes once; Memory owns discovery and reads. |
 
 `Telementry` is the existing directory spelling. Source style and change requirements are in [AGENTS.md](AGENTS.md).
 

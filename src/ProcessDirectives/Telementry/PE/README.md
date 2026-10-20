@@ -1,6 +1,6 @@
 # PE process telemetry
 
-Windows x64 reader for native x64/WoW64 mapped PE images. Queries borrow process handles, return owned metadata, and use cached typed `NtReadVirtualMemory` from [imports.rs](../../imports.rs).
+Windows x64 reader for native x64/WoW64 mapped PE images. Queries borrow process handles, return owned metadata, and reuse the shared exact native reader in [Memory/helpers.rs](../Advanced/Memory/helpers.rs), backed by cached typed `NtReadVirtualMemory` from [imports.rs](../../imports.rs).
 
 | File | Responsibility |
 | --- | --- |
@@ -17,6 +17,7 @@ Process queries take `handle: BorrowedHandle<'_>` and `print_errors: bool`. Head
 | Function | Return |
 | --- | --- |
 | `query_process_pe_address(handle, print_errors)` | `io::Result<ProcessPeAddress>` |
+| `query_process_pe_address_from_peb(handle, native_peb_base_address, print_errors)` | `io::Result<ProcessPeAddress>`; reuses Generic's native PEB address for the same process. |
 | `validate_process_pe_image(handle, image_base_address, print_errors)` | `io::Result<usize>`; remote NT signature address. |
 | `query_process_image_file_header(handle, image_base_address, print_errors)` | `io::Result<IMAGE_FILE_HEADER>` |
 | `query_process_image_optional_header(handle, image_base_address, print_errors)` | `io::Result<ProcessOptionalHeader>` |
@@ -40,6 +41,7 @@ Process queries take `handle: BorrowedHandle<'_>` and `print_errors: bool`. Head
 | `ProcessPeAddress.image_base_address` | `usize` | Main executable base reported by that PEB, after marker validation. |
 | `ProcessPeAddress.is_wow64` | `bool` | Whether discovery selected PEB32. |
 | `ProcessOptionalHeader.magic` | `u16` | PE32 `0x10B` or PE32+ `0x20B`, matching the machine. |
+| `ProcessOptionalHeader.entry_point_rva` | `u32` | Declared `AddressOfEntryPoint` relative to the loaded image base; zero means absent, and nonzero values must fit `SizeOfImage`. This is not a remote pointer or recovered runtime entry point. |
 | `ProcessOptionalHeader.size_of_image` | `u32` | Declared in-memory image size. |
 | `ProcessOptionalHeader.size_of_headers` | `u32` | Declared combined header size. |
 | `ProcessOptionalHeader.section_alignment` | `u32` | Declared in-memory section alignment. |
@@ -68,13 +70,15 @@ Process queries take `handle: BorrowedHandle<'_>` and `print_errors: bool`. Head
 
 Each query validates only the stages needed for its result; COFF queries do not validate optional headers/sections.
 
-1. **Discovery:** `NtQueryInformationProcess(ProcessWow64Information)` selects PEB32 when nonzero; otherwise Generic's `query_process_basic_information` supplies native PEB64. Read `ImageBaseAddress` at x64 offset `0x10` (8 bytes) or WoW64 offset `0x08` (4 bytes, zero-extended). Validate query lengths, PEB32 range, nonzero addresses, arithmetic, and exact transfers; validate image markers before returning.
+1. **Discovery:** `query_process_pe_address` obtains the native PEB through Generic's `query_process_basic_information`; `query_process_pe_address_from_peb` reuses an already collected native PEB address from the same process. `NtQueryInformationProcess(ProcessWow64Information)` selects the separate PEB32 when nonzero, otherwise use that native PEB64 address. Read `ImageBaseAddress` at x64 offset `0x10` (8 bytes) or WoW64 offset `0x08` (4 bytes, zero-extended). Validate query lengths, PEB32 range, nonzero addresses, arithmetic, and exact transfers; validate image markers before returning.
 2. **Markers:** Read the 64-byte DOS header; require `MZ` at base. Signed `e_lfanew` at `0x3C` must be at least 64. Check arithmetic and read exactly 4 bytes at `base + e_lfanew` for `PE\0\0`. Return that NT signature address. No allocation depends on `e_lfanew`; matches elsewhere do not qualify.
 3. **COFF:** Read all 20 bytes after the NT signature. Require supported machine, 1-96 sections, `IMAGE_FILE_EXECUTABLE_IMAGE`, and optional-header size at least 96 bytes (x86) or 112 (x64). DLLs with the flag are accepted; sizes need not equal 224/240. Timestamp/symbol fields are uninterpreted.
-4. **Optional header:** Read the first 64 bytes. Require machine/magic agreement; nonzero image/header sizes and alignment; headers within image; `SizeOfImage` divisible by `SectionAlignment`; entire declared optional header within `SizeOfHeaders`; nonoverflowing addresses. This is not a full optional-header/data-directory parser.
+4. **Optional header:** Read the first 64 bytes. Require machine/magic agreement; nonzero image/header sizes and alignment; headers within image; `SizeOfImage` divisible by `SectionAlignment`; entire declared optional header within `SizeOfHeaders`; nonoverflowing addresses. Read `AddressOfEntryPoint` at common PE32/PE32+ offset `0x10`; allow zero for an absent entry point, otherwise require the RVA below `SizeOfImage`. This is not a full optional-header/data-directory parser and does not establish whether the entry point belongs to an executable section.
 5. **Sections:** Reuse validated headers via private `ValidatedImage`. Locate the table using declared `SizeOfOptionalHeader`; require the complete table within `SizeOfHeaders`. Read once into a stack buffer bounded to `96 * 40 = 3840` bytes. Each RVA must align to `SectionAlignment`; checked RVA + span must fit `SizeOfImage`; remote address must not overflow. Zero spans remain zero.
 
 Section records preserve table order. Allocation depends on section count, not content sizes; failures return no partial list. Contents, overlap, ordering, and actual memory-map extents are not validated. Declared section spans need not be wholly readable.
+
+The main executable's declared entry VA is `image.image_base_address + optional.entry_point_rva` when the RVA is nonzero. [Memory's entry-point selector](../Advanced/Memory/README.md#choosing-the-declared-entry-point) finds its containing readable executable memory region in the collected map; callers may then pass that region and offset to Signatures. Section names/flags are not needed for that choice. Packed or modified images may declare a loader stub; this is not original-entry-point recovery or the current thread instruction pointer.
 
 PEB/headers are target-controlled and reads are non-atomic. Memory can change, unmap, or lose access after validation. These checks establish neither full PE validity, image authenticity, nor a file-signature verification. Never dereference remote addresses locally.
 
@@ -106,7 +110,7 @@ Opcode matches establish neither instruction boundaries, executable code, nor ma
 | Successful short remote read | `UnexpectedEof` |
 | Section-vector reservation | `OutOfMemory` |
 
-The private reader checks address arithmetic and exact transfer length; all remote memory reads use the pinned typed API pointer.
+The shared reader in Memory checks address arithmetic and exact transfer length; PE re-exports it crate-wide for existing internal callers. All remote memory reads use the pinned typed API pointer.
 
 ## Example and verification
 
@@ -134,7 +138,7 @@ fn inspect_process_pe() -> std::io::Result<()>
 }
 ```
 
-`cargo check --tests` compiles the PE components; this folder currently has no automated tests, including the matcher. After adding the example, `cargo test inspect_process_pe -- --nocapture` exercises current-process discovery/headers/sections without administrator permissions. Keep the process handle open when reading section contents.
+`cargo test --offline pe_optional_headers` checks entry RVAs in PE32/PE32+ header fixtures. Memory's integration test verifies live main-image entry-point discovery, region selection, and the handoff into Signatures. After adding the example, `cargo test inspect_process_pe -- --nocapture` exercises current-process discovery/headers/sections without administrator permissions. Keep the process handle open when reading section contents. Live WoW64 targets require separate manual verification.
 
 ## References
 

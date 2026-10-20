@@ -129,6 +129,8 @@ The helper selects native PEB64 or WoW64 PEB32 and reads the process-parameters 
 
 Checks cover normalized pointers, declared block sizes, even UTF-16 lengths, length/capacity consistency, alignment, checked address arithmetic, and exact transfers. Native 16-bit string lengths bound allocations; empty strings stay empty.
 
+Process-parameter snapshots retain Generic's native/WoW64 pointer and string bounds, while the shared native read implementation lives in [Memory/helpers.rs](../Advanced/Memory/helpers.rs). It preserves exact-transfer checks and original native errors.
+
 These are mutable stored values observed at collection time. The current directory can change; the command line can be modified and does not prove original startup arguments.
 
 ### ProcessWindowData and WindowData

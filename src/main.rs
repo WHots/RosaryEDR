@@ -30,6 +30,11 @@ mod process_pe_tests;
 #[path = "ProcessDirectives/Telementry/Advanced/Memory/data.rs"]
 mod process_memory_tests;
 
+#[cfg(test)]
+#[allow(dead_code, reason = "Section signature telemetry is available for standalone collection and is not wired into the ETW flow.")]
+#[path = "ProcessDirectives/Telementry/Advanced/Signatures/data.rs"]
+mod process_signature_tests;
+
 
 
 fn main() -> ExitCode
