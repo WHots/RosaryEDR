@@ -45,6 +45,7 @@ impl CompiledSignature
 
         let mut bytes = Vec::new();
         let mut masks = Vec::new();
+
         bytes.try_reserve_exact(capacity).map_err(|_| signature_error(io::ErrorKind::OutOfMemory, "Could not allocate signature bytes.", print_errors))?;
         masks.try_reserve_exact(capacity).map_err(|_| signature_error(io::ErrorKind::OutOfMemory, "Could not allocate signature masks.", print_errors))?;
 
@@ -301,6 +302,7 @@ impl SignatureSet
         {
             let pattern = CompiledSignature::from_pattern(signature.pattern, print_errors)?;
             let mut name = String::new();
+            
             name.try_reserve_exact(signature.name.len()).map_err(|_| signature_error(io::ErrorKind::OutOfMemory, "Could not allocate a signature label.", print_errors))?;
             name.push_str(signature.name);
             overlap = overlap.max(pattern.bytes.len() - 1);

@@ -233,7 +233,9 @@ fn scan_import_thunks(memory: &mut MemoryReader<impl FnMut(usize, &mut [u8]) -> 
         let displacement = index * width;
         let iat_rva = table.iat_rva.checked_add(displacement).ok_or_else(|| memory_error(io::ErrorKind::InvalidData, "An IAT offset overflows.", print_errors))?;
         let mut pointer = [0_u8; 8];
+
         memory.read(iat_rva, &mut pointer[..width])?;
+
         let target_va = u64::from_le_bytes(pointer) as usize;
         let mut lookup = [0_u8; 8];
 
@@ -268,7 +270,9 @@ fn scan_import_thunks(memory: &mut MemoryReader<impl FnMut(usize, &mut [u8]) -> 
         }
 
         state.result.entries_scanned += 1;
+
         let mut ordinal = None;
+
         let api_name = if table.lookup_rva == 0
         {
             None
@@ -329,6 +333,7 @@ fn scan_import_thunks(memory: &mut MemoryReader<impl FnMut(usize, &mut [u8]) -> 
         else
         {
             let group_index = state.result.imports.len();
+            
             state.groups.try_reserve(1).map_err(|_| memory_error(io::ErrorKind::OutOfMemory, "Could not allocate import groups.", print_errors))?;
             state.result.imports.try_reserve(1).map_err(|_| memory_error(io::ErrorKind::OutOfMemory, "Could not allocate API matches.", print_errors))?;
             state.result.imports.push(ImportApiHits

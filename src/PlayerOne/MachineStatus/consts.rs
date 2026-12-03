@@ -1,0 +1,23 @@
+use windows_sys::core::{GUID, PCWSTR, w};
+
+pub(super) const REG_KEY_IS_NOT_HERE_BRO: &str = "Failed to find key";
+pub(super) const SECURE_BOOT_KEY: PCWSTR = w!(r"SYSTEM\CurrentControlSet\Control\SecureBoot\State");
+pub(super) const SECURE_BOOT_VALUE: PCWSTR = w!("UEFISecureBootEnabled");
+pub(super) const ANTIMALWARE_REGISTRATION_KEY: PCWSTR = w!(r"SOFTWARE\Microsoft\Security Center\Provider\Av");
+pub(super) const ANTIMALWARE_DISPLAY_NAME: PCWSTR = w!("DISPLAYNAME");
+pub(super) const ANTIMALWARE_DISPLAY_NAME_MAX_UNITS: usize = 1_024;
+pub(super) const REGISTRY_KEY_NAME_MAX_UNITS: usize = 256;
+pub(super) const SMARTSCREEN_POLICY_KEY: PCWSTR = w!(r"SOFTWARE\Policies\Microsoft\Windows\System");
+pub(super) const SMARTSCREEN_POLICY_ENABLED: PCWSTR = w!("EnableSmartScreen");
+pub(super) const SMARTSCREEN_POLICY_LEVEL: PCWSTR = w!("ShellSmartScreenLevel");
+pub(super) const SMARTSCREEN_EXPLORER_KEY: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer");
+pub(super) const SMARTSCREEN_EXPLORER_SETTING: PCWSTR = w!("SmartScreenEnabled");
+pub(super) const SMARTSCREEN_SETTING_MAX_UNITS: usize = 32;
+pub(super) const TPM_NAMESPACE: PCWSTR = w!(r"ROOT\CIMV2\Security\MicrosoftTpm");
+pub(super) const TPM_CLASS: PCWSTR = w!("Win32_Tpm");
+pub(super) const TPM_ENABLED_PROPERTY: PCWSTR = w!("IsEnabled_InitialValue");
+pub(super) const TPM_ENUM_TIMEOUT_MS: i32 = 5_000;
+pub(super) const CPUID_FEATURES: u32 = 1;
+pub(super) const CPUID_HYPERVISOR_PRESENT: u32 = 1 << 31;
+pub(super) const IID_WBEM_LOCATOR: GUID = GUID::from_u128(0xdc12a687_737f_11cf_884d_00aa004b2e24);
+pub(super) const IID_WSC_PRODUCT_LIST: GUID = GUID::from_u128(0x722a338c_6e8e_4e72_ac27_1417fb0c81c2);

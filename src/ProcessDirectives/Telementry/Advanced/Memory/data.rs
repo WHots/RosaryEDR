@@ -50,6 +50,7 @@ pub fn collect_memory_data(handle: BorrowedHandle<'_>, scan_size: Option<usize>,
 
     let sections = query_process_sections(handle, image.image_base_address, print_errors)?;
     let regions = query_memory_regions(handle, print_errors)?;
+    
     Ok(MemoryData
     {
         process,

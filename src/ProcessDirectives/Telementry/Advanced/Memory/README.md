@@ -11,7 +11,7 @@ Contributor requirements for throughput, bounded memory, and performance validat
 | [data.rs](data.rs) | Central `collect_memory_data` record, public `consts` module, and `MemoryRegion`/`query_memory_regions` exports. |
 | [consts.rs](consts.rs) | Configurable streaming read size, retained-overlap limit, total buffer cap, and compile-time chunk validation. |
 | [helpers.rs](helpers.rs) | Full memory-map walk, permission classification, `entry_point_region`, bounded chunk reader, shared native exact reader, and image-relative reader for IAT. |
-| [IAT/data.rs](IAT/data.rs) | `iat::collect_import_data`; consumes collected image metadata and returns owned import results. |
+| [IAT/data.rs](IAT/data.rs) | `iat::collect_import_data`; consumes collected image metadata and returns owned import results. See the [IAT guide](IAT/README.md) for its API, fields, limits, and usage. |
 | [IAT/imports_diag.rs](IAT/imports_diag.rs) | Import traversal, matching, counting, and unresolved-slot reporting. |
 | [IAT/helpers.rs](IAT/helpers.rs) | Import names and IAT-slot file-offset mapping. |
 
@@ -116,6 +116,6 @@ The map is a non-atomic snapshot. Mappings/protections can change after discover
 
 The full collector retains Generic/PE failure requirements. Use standalone `query_memory_regions` for targets whose PE headers cannot be parsed. Components are currently compiled in test builds; ETW does not invoke them.
 
-`cargo test --offline process_memory_tests` covers bounded streaming of a synthetic region above 4 GiB, overlap contents, configured limit rejection, early stopping, region permission/state classification, private executable allocations, full-map ordering, access denial, entry selection, and live Memory-to-Signatures handoff, alongside the IAT fixtures. Full Generic tests still require desktop enumeration; live WoW64 requires separate manual verification.
+`cargo check --offline --tests` compiles Memory and IAT through the current test-only module declarations. The current Memory sources contain no automated tests; compilation does not verify live map collection, streaming, or import traversal. Live full collection requires desktop enumeration, and WoW64 needs separate verification. See [IAT usage and verification](IAT/README.md#usage-and-verification) for an import-scan example and its coverage limits.
 
 References: [VirtualQueryEx](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex), [memory-region fields](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-memory_basic_information), [page protections](https://learn.microsoft.com/en-us/windows/win32/memory/memory-protection-constants), [PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format).

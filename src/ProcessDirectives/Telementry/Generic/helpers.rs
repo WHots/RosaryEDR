@@ -505,6 +505,7 @@ pub fn query_process_parameters(handle: BorrowedHandle<'_>, print_errors: bool) 
     }
 
     let is_wow64 = wow64_peb != 0;
+    
     let peb_address = if is_wow64
     {
         wow64_peb

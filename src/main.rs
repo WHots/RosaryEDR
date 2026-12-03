@@ -6,6 +6,10 @@ mod etw;
 #[path = "ErrorHandle/mod.rs"]
 mod error_handle;
 
+#[allow(dead_code, reason = "Machine status is a standalone snapshot for client telemetry.")]
+#[path = "PlayerOne/MachineStatus/data.rs"]
+mod machine_status;
+
 #[cfg(test)]
 #[path = "ProcessDirectives/imports.rs"]
 mod process_imports;
