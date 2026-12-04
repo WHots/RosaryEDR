@@ -8,9 +8,10 @@ Contributor requirements for throughput, bounded memory, and performance validat
 
 | File | Role |
 | --- | --- |
-| [data.rs](data.rs) | Central `collect_memory_data` record, public `consts` module, and `MemoryRegion`/`query_memory_regions` exports. |
+| [data.rs](data.rs) | Central `collect_memory_data` record, public `config`/`consts` modules, and `MemoryRegion`/`ScanScratch`/`query_memory_regions` exports. |
+| [config.rs](config.rs) | Compile-time toggles for `MEM_PRIVATE`/`MEM_MAPPED`/`MEM_IMAGE` inclusion and per-type executable-only filtering. |
 | [consts.rs](consts.rs) | Configurable streaming read size, retained-overlap limit, total buffer cap, and compile-time chunk validation. |
-| [helpers.rs](helpers.rs) | Full memory-map walk, permission classification, `entry_point_region`, bounded chunk reader, shared native exact reader, and image-relative reader for IAT. |
+| [helpers.rs](helpers.rs) | Filtered memory-map walk, permission classification, `entry_point_region`, reusable volatile-wiped `ScanScratch` and bounded chunk reader, shared native exact reader, and image-relative reader for IAT. |
 | [IAT/data.rs](IAT/data.rs) | `iat::collect_import_data`; consumes collected image metadata and returns owned import results. See the [IAT guide](IAT/README.md) for its API, fields, limits, and usage. |
 | [IAT/imports_diag.rs](IAT/imports_diag.rs) | Import traversal, matching, counting, and unresolved-slot reporting. |
 | [IAT/helpers.rs](IAT/helpers.rs) | Import names and IAT-slot file-offset mapping. |
@@ -25,29 +26,46 @@ Contributor requirements for throughput, bounded memory, and performance validat
 | `image` | `ProcessPeAddress` | Selected native/WoW64 PEB, main-image base, and WoW64 flag; [PE fields](../../PE/README.md#returned-records). |
 | `header` | `ProcessOptionalHeader` | PE magic, declared entry RVA, image/header sizes, and section alignment. |
 | `sections` | `Vec<ProcessSection>` | Declared PE section layout; separate from actual memory-map regions. |
-| `regions` | `Vec<MemoryRegion>` | Full process memory map in ascending address order: free, reserved, and committed ranges with classifications. |
+| `regions` | `Vec<MemoryRegion>` | Filtered committed regions in ascending address order matching [config.rs](config.rs) toggles (`MEM_PRIVATE`, `MEM_MAPPED`, `MEM_IMAGE`). |
 | `scan_size` | `usize` | Image-prefix bound for consumers such as IAT; does not clip the region list or region scans. |
 
 Main-image discovery reuses Generic's native PEB address and selects the separate PEB32 for WoW64. `scan_size = None` uses `SizeOfImage`; `Some(n)` must be nonzero and no larger than the image. Setup metadata queries are independent of that prefix. Collection returns the first error without partial records.
 
-## Region list and classifications
+## Region list, filtering, and classifications
 
-`query_memory_regions(handle, print_errors) -> io::Result<Vec<MemoryRegion>>` is also exported directly by `data.rs`. Use it when only memory ranges are needed: it requires `PROCESS_QUERY_INFORMATION` and has no PE, PEB, Generic, or desktop prerequisite. It calls `VirtualQueryEx` once per reported range, retaining metadata rather than page contents.
+`query_memory_regions(handle, print_errors) -> io::Result<Vec<MemoryRegion>>` is also exported directly by `data.rs`. Use it when only memory ranges are needed: it requires `PROCESS_QUERY_INFORMATION` and has no PE, PEB, Generic, or desktop prerequisite. It calls `VirtualQueryEx` across the address space, retains metadata rather than page contents, and stores only committed regions allowed by [config.rs](config.rs).
+
+Always excluded from collection and reads:
+- Uncommitted states: `MEM_FREE`, `MEM_RESERVE`.
+- Unreadable/unsafe page protections and modifiers: `PAGE_NOACCESS`, `PAGE_GUARD`, `PAGE_NOCACHE`, `PAGE_WRITECOMBINE`.
+
+Edit [config.rs](config.rs) and rebuild to toggle collected allocation types and executable-only filtering (`Memory/data.rs::config`):
+
+| Constant | Default | Controls |
+| --- | --- | --- |
+| `SCAN_MEM_PRIVATE` | `true` | Include committed `MEM_PRIVATE` regions. |
+| `SCAN_MEM_MAPPED` | `true` | Include committed `MEM_MAPPED` regions. |
+| `SCAN_MEM_IMAGE` | `true` | Include committed `MEM_IMAGE` regions. |
+| `MEM_PRIVATE_EXECUTABLE_ONLY` | `true` | Require executable protection for `MEM_PRIVATE` (`false` also includes readable non-executable private regions). |
+| `MEM_MAPPED_EXECUTABLE_ONLY` | `true` | Require executable protection for `MEM_MAPPED` (`false` also includes readable non-executable mapped regions). |
+| `MEM_IMAGE_EXECUTABLE_ONLY` | `true` | Require executable protection for `MEM_IMAGE` (`false` also includes readable non-executable image regions). |
+
+At least one of `SCAN_MEM_PRIVATE`, `SCAN_MEM_MAPPED`, or `SCAN_MEM_IMAGE` must be enabled (verified at compile time).
 
 | `MemoryRegion` field | Type | Meaning |
 | --- | --- | --- |
 | `address` | `usize` | Numeric region start. |
-| `allocation_base` | `Option<usize>` | Containing allocation base when reported; `None` for free/unreported allocations. |
+| `allocation_base` | `Option<usize>` | Containing allocation base when reported for committed ranges; `None` otherwise. |
 | `size` | `usize` | Uniform-region byte length; remains native-width, including lengths above 4 GiB. |
-| `state` | `u32` | Raw Windows `MEM_FREE`, `MEM_RESERVE`, or `MEM_COMMIT` state. |
+| `state` | `u32` | Raw Windows region state (`MEM_COMMIT` for collected regions). |
 | `protection` | `u32` | Reported protection and modifiers for committed pages; zero for uncommitted ranges. |
-| `memory_type` | `u32` | Raw `MEM_IMAGE`, `MEM_MAPPED`, or `MEM_PRIVATE`; zero for free ranges. This is allocation type, not execution permission. |
-| `readable` | `bool` | Committed, unguarded pages with a read-capable base protection. |
-| `writable` | `bool` | Committed, unguarded pages with write/copy-on-write permission. |
-| `executable` | `bool` | Committed pages whose base protection includes execution, including guarded executable candidates. |
-| `guarded` | `bool` | Committed protection includes `PAGE_GUARD`; the reader rejects these ranges. |
+| `memory_type` | `u32` | Raw `MEM_IMAGE`, `MEM_MAPPED`, or `MEM_PRIVATE`; zero for uncommitted ranges. This is allocation type, not execution permission. |
+| `readable` | `bool` | Committed pages without `PAGE_NOACCESS`, `PAGE_GUARD`, `PAGE_NOCACHE`, or `PAGE_WRITECOMBINE` and with a read-capable or x64 `PAGE_EXECUTE` base protection. |
+| `writable` | `bool` | Committed pages without excluded modifiers that grant write/copy-on-write permission. |
+| `executable` | `bool` | Committed pages without excluded modifiers whose base protection includes execution. |
+| `guarded` | `bool` | Committed protection includes `PAGE_GUARD`; excluded from collection and rejected by readers. |
 
-Read-capable protections are `PAGE_READONLY`, `PAGE_READWRITE`, `PAGE_WRITECOPY`, `PAGE_EXECUTE_READ`, `PAGE_EXECUTE_READWRITE`, and `PAGE_EXECUTE_WRITECOPY`. `PAGE_EXECUTE` alone is classified executable but not readable. Readability/writability are false for guard, free, and reserved ranges. Fields Windows leaves undefined for free/reserved memory are normalized rather than interpreted.
+Read-capable base protections on x64 are `PAGE_READONLY`, `PAGE_READWRITE`, `PAGE_WRITECOPY`, `PAGE_EXECUTE`, `PAGE_EXECUTE_READ`, `PAGE_EXECUTE_READWRITE`, and `PAGE_EXECUTE_WRITECOPY`. `PAGE_EXECUTE` is treated as readable because execute access implies read access on x64 and `NtReadVirtualMemory` reads execute-only pages. Readability, writability, and executability are false for `MEM_FREE`, `MEM_RESERVE`, `PAGE_NOACCESS`, `PAGE_GUARD`, `PAGE_NOCACHE`, and `PAGE_WRITECOMBINE`. Control Flow Guard modifier bits (such as `PAGE_TARGETS_INVALID`) do not exclude otherwise valid pages.
 
 These flags are independent classifications: a region can be readable, writable, and executable together. Executable permission identifies candidates rather than proving that a page contains instructions. JIT/stub/private unpacked allocations can qualify; encrypted or not-yet-executable code may require later recollection.
 
@@ -90,7 +108,7 @@ Edit [consts.rs](consts.rs) and rebuild to tune streaming reads. The constants a
 | `MAX_READ_OVERLAP_SIZE` | `64 * 1024 - 1` (65,535 bytes) | Maximum bytes a caller may request to retain between reads for boundary comparisons. |
 | `MAX_READ_BUFFER_SIZE` | `128 * 1024` (128 KiB) | Maximum requested buffer size, including new bytes and retained overlap. |
 
-A nonempty region scan allocates one buffer, reuses it across reads, and frees it when the function returns, including early stopping and errors. It does not accumulate copies of earlier chunks. These constants bound the streaming byte buffer; compiled patterns, results, region metadata, and allocator bookkeeping are separate. The shared exact reader used by Generic/PE/IAT writes into caller-owned buffers and keeps its existing bounds.
+A nonempty standalone `read_region_chunks` scan allocates one `ScanScratch` buffer, reuses it across reads, and volatile-zeros it (`ptr::write_volatile` + `compiler_fence(Ordering::SeqCst)`) in `Drop` before freeing on return, including early stopping, errors, and unwinding. Callers scanning multiple regions or processes can keep one `ScanScratch` to reuse its capacity across `ScanScratch::read_region_chunks` calls, call `wipe()` to volatile-zero in place between processes without freeing, or call `release()` to volatile-zero and free the backing allocation immediately. Growing a `ScanScratch` buffer wipes and releases the previous allocation first so remote bytes never linger in a reallocated heap block, and `Debug` redacts buffer contents. It does not accumulate copies of earlier chunks. These constants bound the streaming byte buffer; compiled patterns, results, region metadata, and allocator bookkeeping are separate. The shared exact reader used by Generic/PE/IAT writes into caller-owned buffers and keeps its existing bounds.
 
 `READ_CHUNK_SIZE` must be nonzero and fit within `MAX_READ_BUFFER_SIZE`; `MAX_READ_OVERLAP_SIZE` must be smaller than the buffer cap to leave room for new bytes. Invalid settings fail compilation. Each requested overlap must fit `MAX_READ_OVERLAP_SIZE`. Before allocating or reading, the reader checks `min(READ_CHUNK_SIZE, remaining_region_bytes) + overlap_size` for overflow and against `MAX_READ_BUFFER_SIZE`. Excessive requests return `InvalidInput` rather than shortening the scan or dropping boundary bytes.
 
@@ -98,11 +116,12 @@ Overlap is independent of read size, allowing a pattern to span multiple small r
 
 ### Streaming and exact reads
 
-`helpers::read_region_chunks(region, start_offset, overlap_size, read_memory, visit, print_errors)` streams a selected readable suffix. Its exact-read callback fills each supplied buffer or fails; its visitor receives the region-relative window offset and successfully read bytes, returning false to stop.
+`helpers::read_region_chunks(region, start_offset, overlap_size, read_memory, visit, print_errors)` streams a selected readable suffix through a scoped `ScanScratch`. `ScanScratch::read_region_chunks(...)` provides the same streaming contract while reusing one caller-owned buffer across regions. Its exact-read callback fills each supplied buffer or fails; its visitor receives the region-relative window offset and successfully read bytes, returning false to stop.
 
 - Read at most `READ_CHUNK_SIZE` new bytes per callback, reuse one buffer, and retain overlap locally.
+- Volatile-zero buffered bytes before freeing on `Drop`, `ScanScratch::release()`, or buffer growth, and on demand via `ScanScratch::wipe()`.
 - Reject null/overflowing ranges, offsets past the region, excessive overlap, and buffers above the configured cap before reading.
-- Reject uncommitted, unreadable, or guarded metadata with `PermissionDenied`.
+- Reject uncommitted (`MEM_FREE`/`MEM_RESERVE`), unreadable (`PAGE_NOACCESS`), or excluded-flag (`PAGE_GUARD`, `PAGE_NOCACHE`, `PAGE_WRITECOMBINE`) metadata with `PermissionDenied`.
 - Permit offset equal to region size as an empty scan. Return actual transferred bytes.
 - Never copy overlap from outside the selected range. A failed/short read returns an error without visiting partial bytes.
 
@@ -116,6 +135,6 @@ The map is a non-atomic snapshot. Mappings/protections can change after discover
 
 The full collector retains Generic/PE failure requirements. Use standalone `query_memory_regions` for targets whose PE headers cannot be parsed. Components are currently compiled in test builds; ETW does not invoke them.
 
-`cargo check --offline --tests` compiles Memory and IAT through the current test-only module declarations. The current Memory sources contain no automated tests; compilation does not verify live map collection, streaming, or import traversal. Live full collection requires desktop enumeration, and WoW64 needs separate verification. See [IAT usage and verification](IAT/README.md#usage-and-verification) for an import-scan example and its coverage limits.
+`cargo check --offline --tests` compiles Memory and IAT through the current test-only module declarations. The current Memory sources contain no automated tests; compilation does not verify live map collection, filtering, streaming, or import traversal. Live full collection requires desktop enumeration, and WoW64 needs separate verification. See [IAT usage and verification](IAT/README.md#usage-and-verification) for an import-scan example and its coverage limits.
 
 References: [VirtualQueryEx](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex), [memory-region fields](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-memory_basic_information), [page protections](https://learn.microsoft.com/en-us/windows/win32/memory/memory-protection-constants), [PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format).

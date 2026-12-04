@@ -6,9 +6,17 @@ mod etw;
 #[path = "ErrorHandle/mod.rs"]
 mod error_handle;
 
-#[allow(dead_code, reason = "Machine status is a standalone snapshot for client telemetry.")]
-#[path = "PlayerOne/MachineStatus/data.rs"]
-mod machine_status;
+#[allow(dead_code, reason = "Machine security is a standalone snapshot for client telemetry.")]
+#[path = "PlayerOne/MachineSecurity/data.rs"]
+mod machine_security;
+
+#[allow(dead_code, reason = "Machine resource is a standalone snapshot for client telemetry.")]
+#[path = "PlayerOne/MachineResource/data.rs"]
+mod machine_resource;
+
+#[allow(dead_code, reason = "Generic self-protections are available for startup hardening and are not yet wired into main.")]
+#[path = "Protections/Generic/data.rs"]
+mod generic_protections;
 
 #[cfg(test)]
 #[path = "ProcessDirectives/imports.rs"]
@@ -26,7 +34,7 @@ mod process_telemetry_tests;
 
 #[cfg(test)]
 #[allow(dead_code, reason = "PE telemetry helpers are compiled for validation but are intentionally not wired into the ETW flow.")]
-#[path = "ProcessDirectives/Telementry/PE/helpers.rs"]
+#[path = "ProcessDirectives/Telementry/PE/data.rs"]
 mod process_pe_tests;
 
 #[cfg(test)]

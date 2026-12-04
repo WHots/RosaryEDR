@@ -1,8 +1,7 @@
 use std::arch::x86_64::__cpuid;
-use std::collections::{HashMap, HashSet};
-use std::ffi::{OsStr, OsString, c_void};
+use std::ffi::{OsString, c_void};
 use std::io;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::ptr::{null, null_mut};
 use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS, E_ACCESSDENIED, E_OUTOFMEMORY, REGDB_E_CLASSNOTREG, RPC_E_CHANGED_MODE, S_FALSE, SysAllocString, SysFreeString, SysStringLen, TBS_E_TPM_NOT_FOUND, VARIANT_FALSE, VARIANT_TRUE};
@@ -16,8 +15,8 @@ use windows_sys::Win32::System::Variant::{VARIANT, VT_BOOL, VariantClear};
 use windows_sys::Win32::System::Wmi::{WBEM_E_ACCESS_DENIED, WBEM_FLAG_CONNECT_USE_MAX_WAIT, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_FALSE, WBEM_S_TIMEDOUT, WbemLocator};
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR};
 
-use super::consts::{ANTIMALWARE_DISPLAY_NAME, ANTIMALWARE_DISPLAY_NAME_MAX_UNITS, ANTIMALWARE_REGISTRATION_KEY, CPUID_FEATURES, CPUID_HYPERVISOR_PRESENT, IID_WBEM_LOCATOR, IID_WSC_PRODUCT_LIST, REG_KEY_IS_NOT_HERE_BRO, REGISTRY_KEY_NAME_MAX_UNITS, SECURE_BOOT_KEY, SECURE_BOOT_VALUE, SMARTSCREEN_EXPLORER_KEY, SMARTSCREEN_EXPLORER_SETTING, SMARTSCREEN_POLICY_ENABLED, SMARTSCREEN_POLICY_KEY, SMARTSCREEN_POLICY_LEVEL, SMARTSCREEN_SETTING_MAX_UNITS, TPM_CLASS, TPM_ENABLED_PROPERTY, TPM_ENUM_TIMEOUT_MS, TPM_NAMESPACE};
-use super::{AntimalwareProvider, AntimalwareState, SecureBootStatus, SmartScreenMode, SmartScreenSource, SmartScreenStatus, TpmStatus, TpmVersion, WindowsVersion};
+use super::consts::{ANTIMALWARE_DISPLAY_NAME, ANTIMALWARE_DISPLAY_NAME_MAX_UNITS, ANTIMALWARE_REGISTRATION_KEY, ANTIMALWARE_STACK_PROVIDERS, CPUID_FEATURES, CPUID_HYPERVISOR_PRESENT, IID_WBEM_LOCATOR, IID_WSC_PRODUCT_LIST, REG_KEY_IS_NOT_HERE_BRO, REGISTRY_KEY_NAME_MAX_UNITS, SECURE_BOOT_KEY, SECURE_BOOT_VALUE, SMARTSCREEN_EXPLORER_KEY, SMARTSCREEN_EXPLORER_SETTING, SMARTSCREEN_POLICY_ENABLED, SMARTSCREEN_POLICY_KEY, SMARTSCREEN_POLICY_LEVEL, SMARTSCREEN_SETTING_MAX_UNITS, TPM_CLASS, TPM_ENABLED_PROPERTY, TPM_ENUM_TIMEOUT_MS, TPM_NAMESPACE};
+use super::{AntimalwareProvider, AntimalwareState, ProductGuid, SecureBootStatus, SmartScreenMode, SmartScreenSource, SmartScreenStatus, TpmStatus, TpmVersion, WindowsVersion};
 use crate::error_handle::{handle_last_error, handle_ntstatus_error, handle_std_error, handle_win32_error};
 
 /// Queries the current firmware mode and Windows' cached Secure Boot state.
@@ -225,6 +224,8 @@ pub fn query_antimalware_providers(print_errors: bool) -> io::Result<Vec<Antimal
     }
 
     let mut providers = Vec::new();
+    providers.try_reserve_exact(count as usize).map_err(|_| report_error(io::ErrorKind::OutOfMemory, "Could not allocate antivirus provider list", context, print_errors))?;
+
     for index in 0..count as u32
     {
         let product = unsafe { ComPtr::<WscProductVtable>::receive(|out| (list.vtable().get_item)(list.as_raw(), index, out), "Opening a Security Center antivirus product", print_errors) }?;
@@ -260,32 +261,19 @@ pub fn query_antimalware_providers(print_errors: bool) -> io::Result<Vec<Antimal
         return Ok(providers);
     }
 
-    if let Ok(mut ids) = query_antimalware_product_guids(print_errors)
-    {
-        let mut names = HashSet::new();
-        for provider in &providers
-        {
-            if !names.insert(provider.name.as_os_str())
-            {
-                ids.remove(&provider.name);
-            }
-        }
-
-        for provider in &mut providers
-        {
-            provider.vendor_id = ids.remove(&provider.name).flatten();
-        }
-    }
+    let _ = attach_antimalware_product_guids(&mut providers, print_errors);
 
     Ok(providers)
 }
 
 
-/// Reads Windows Explorer SmartScreen configuration, giving machine policy precedence.
-/// SAFETY: Registry names are static, terminated UTF-16 and each registry read uses a sized output.
+/// Reads Windows Explorer SmartScreen configuration, giving machine policy precedence, without heap allocations on the success path.
+/// SAFETY: Registry names are static, terminated UTF-16 and each registry read uses a sized stack output.
 pub fn query_smartscreen_status(print_errors: bool) -> io::Result<SmartScreenStatus>
 {
     let context = "Reading the SmartScreen machine policy";
+    let mut setting_buffer = [0_u16; SMARTSCREEN_SETTING_MAX_UNITS];
+
     match unsafe { open_existing_registry_key(HKEY_LOCAL_MACHINE, SMARTSCREEN_POLICY_KEY, KEY_QUERY_VALUE, context, false) }
     {
         Ok(key) =>
@@ -308,11 +296,11 @@ pub fn query_smartscreen_status(print_errors: bool) -> io::Result<SmartScreenSta
                 else
                 {
                     let context = "Reading the SmartScreen policy level";
-                    let setting = unsafe { read_registry_string::<SMARTSCREEN_SETTING_MAX_UNITS>(&key, SMARTSCREEN_POLICY_LEVEL, context, print_errors) }?;
-                    match setting.as_deref()
+                    let setting_len = unsafe { read_registry_wide(&key, SMARTSCREEN_POLICY_LEVEL, &mut setting_buffer, context, print_errors) }?;
+                    match setting_len
                     {
-                        Some(value) if value.eq_ignore_ascii_case(OsStr::new("Warn")) => SmartScreenMode::Warn,
-                        Some(value) if value.eq_ignore_ascii_case(OsStr::new("Block")) => SmartScreenMode::WarnAndPreventBypass,
+                        Some(length) if wide_eq_ignore_ascii_case(&setting_buffer[..length], b"Warn") => SmartScreenMode::Warn,
+                        Some(length) if wide_eq_ignore_ascii_case(&setting_buffer[..length], b"Block") => SmartScreenMode::WarnAndPreventBypass,
                         None => SmartScreenMode::Enabled,
                         Some(_) => return Err(report_error(io::ErrorKind::InvalidData, "ShellSmartScreenLevel must be Warn or Block", context, print_errors)),
                     }
@@ -336,13 +324,13 @@ pub fn query_smartscreen_status(print_errors: bool) -> io::Result<SmartScreenSta
 
     let context = "Reading the local Explorer SmartScreen setting";
     let key = unsafe { open_existing_registry_key(HKEY_LOCAL_MACHINE, SMARTSCREEN_EXPLORER_KEY, KEY_QUERY_VALUE, context, print_errors) }?;
-    let setting = unsafe { read_registry_string::<SMARTSCREEN_SETTING_MAX_UNITS>(&key, SMARTSCREEN_EXPLORER_SETTING, context, print_errors) }?;
-    let mode = match setting.as_deref()
+    let setting_len = unsafe { read_registry_wide(&key, SMARTSCREEN_EXPLORER_SETTING, &mut setting_buffer, context, print_errors) }?;
+    let mode = match setting_len
     {
-        Some(value) if value.eq_ignore_ascii_case(OsStr::new("Off")) => SmartScreenMode::Disabled,
-        Some(value) if value.eq_ignore_ascii_case(OsStr::new("Warn")) => SmartScreenMode::Warn,
-        Some(value) if value.eq_ignore_ascii_case(OsStr::new("Block")) => SmartScreenMode::WarnAndPreventBypass,
-        Some(value) if value.eq_ignore_ascii_case(OsStr::new("RequireAdmin")) => SmartScreenMode::RequireAdministrator,
+        Some(length) if wide_eq_ignore_ascii_case(&setting_buffer[..length], b"Off") => SmartScreenMode::Disabled,
+        Some(length) if wide_eq_ignore_ascii_case(&setting_buffer[..length], b"Warn") => SmartScreenMode::Warn,
+        Some(length) if wide_eq_ignore_ascii_case(&setting_buffer[..length], b"Block") => SmartScreenMode::WarnAndPreventBypass,
+        Some(length) if wide_eq_ignore_ascii_case(&setting_buffer[..length], b"RequireAdmin") => SmartScreenMode::RequireAdministrator,
         None => return Ok(SmartScreenStatus { mode: SmartScreenMode::Warn, source: SmartScreenSource::WindowsDefault }),
         Some(_) => return Err(report_error(io::ErrorKind::InvalidData, "Explorer returned an unrecognized SmartScreen setting", context, print_errors)),
     };
@@ -351,14 +339,40 @@ pub fn query_smartscreen_status(print_errors: bool) -> io::Result<SmartScreenSta
 }
 
 
-/// Indexes Security Center registry GUIDs by display name. Duplicate names map to None.
-/// SAFETY: The guard owns the opened key. Subkey buffers are sized and terminated before use.
-fn query_antimalware_product_guids(print_errors: bool) -> io::Result<HashMap<OsString, Option<String>>>
+/// Matches unique Security Center antivirus display names to inline ProductGuid registry subkeys without intermediate HashMap/String allocations.
+/// SAFETY: The guard owns the opened key, and stack UTF-16 buffers are sized and NUL-terminated before Win32 calls.
+fn attach_antimalware_product_guids(providers: &mut [AntimalwareProvider], print_errors: bool) -> io::Result<()>
 {
     let context = "Reading Security Center antivirus registration GUIDs";
     let key = unsafe { open_existing_registry_key(HKEY_LOCAL_MACHINE, ANTIMALWARE_REGISTRATION_KEY, KEY_ENUMERATE_SUB_KEYS, context, print_errors) }?;
-    let mut ids: HashMap<OsString, Option<String>> = HashMap::new();
+    let mut stack_matches = [GuidMatch::Unmatched; ANTIMALWARE_STACK_PROVIDERS];
+    let mut heap_matches = Vec::new();
+    let matches: &mut [GuidMatch] = if providers.len() <= stack_matches.len()
+    {
+        &mut stack_matches[..providers.len()]
+    }
+    else
+    {
+        heap_matches.try_reserve_exact(providers.len()).map_err(|_| report_error(io::ErrorKind::OutOfMemory, "Could not allocate antivirus GUID match states", context, print_errors))?;
+        heap_matches.resize(providers.len(), GuidMatch::Unmatched);
+        &mut heap_matches
+    };
+
+    for index in 0..providers.len()
+    {
+        for other in (index + 1)..providers.len()
+        {
+            if providers[index].name == providers[other].name
+            {
+                matches[index] = GuidMatch::Ambiguous;
+                matches[other] = GuidMatch::Ambiguous;
+            }
+        }
+    }
+
     let mut subkey = [0_u16; REGISTRY_KEY_NAME_MAX_UNITS];
+    let mut display_name = [0_u16; ANTIMALWARE_DISPLAY_NAME_MAX_UNITS];
+
     for index in 0..
     {
         let mut length = subkey.len() as u32;
@@ -377,8 +391,8 @@ fn query_antimalware_product_guids(print_errors: bool) -> io::Result<HashMap<OsS
         }
 
         subkey[length] = 0;
-        let mut guid = GUID::default();
-        if unsafe { IIDFromString(subkey.as_ptr(), &mut guid) } < 0
+        let mut raw_guid = GUID::default();
+        if unsafe { IIDFromString(subkey.as_ptr(), &mut raw_guid) } < 0
         {
             continue;
         }
@@ -390,24 +404,48 @@ fn query_antimalware_product_guids(print_errors: bool) -> io::Result<HashMap<OsS
             Err(error) => return Err(error),
         };
 
-        let Some(name) = unsafe { read_registry_string::<ANTIMALWARE_DISPLAY_NAME_MAX_UNITS>(&product_key, ANTIMALWARE_DISPLAY_NAME, context, print_errors) }? else
+        let Some(name_length) = unsafe { read_registry_wide(&product_key, ANTIMALWARE_DISPLAY_NAME, &mut display_name, context, print_errors) }? else
         {
             continue;
         };
 
-        ids.entry(name).and_modify(|entry| *entry = None).or_insert_with(|| Some(String::from_utf16_lossy(&subkey[..length])));
+        let guid = ProductGuid { data1: raw_guid.data1, data2: raw_guid.data2, data3: raw_guid.data3, data4: raw_guid.data4 };
+
+        for (provider, slot) in providers.iter().zip(matches.iter_mut())
+        {
+            if *slot == GuidMatch::Ambiguous
+            {
+                continue;
+            }
+
+            if provider.name.encode_wide().eq(display_name[..name_length].iter().copied())
+            {
+                *slot = match *slot
+                {
+                    GuidMatch::Unmatched => GuidMatch::Unique(guid),
+                    GuidMatch::Unique(_) | GuidMatch::Ambiguous => GuidMatch::Ambiguous,
+                };
+            }
+        }
     }
 
-    Ok(ids)
+    for (provider, slot) in providers.iter_mut().zip(matches.iter())
+    {
+        if let GuidMatch::Unique(guid) = *slot
+        {
+            provider.vendor_id = Some(guid);
+        }
+    }
+
+    Ok(())
 }
 
 
-/// Reads a bounded registry string while preserving its UTF-16 units and missing state.
-/// SAFETY: The caller supplies a readable, terminated UTF-16 value name.
-unsafe fn read_registry_string<const N: usize>(key: &RegistryKey, name: PCWSTR, context: &str, print_errors: bool) -> io::Result<Option<OsString>>
+/// Reads a bounded REG_SZ value into a caller-supplied UTF-16 buffer without heap allocation, returning the unit count excluding NUL.
+/// SAFETY: The caller supplies a readable, terminated UTF-16 value name and writable buffer slice.
+unsafe fn read_registry_wide(key: &RegistryKey, name: PCWSTR, buffer: &mut [u16], context: &str, print_errors: bool) -> io::Result<Option<usize>>
 {
-    let mut buffer = [0_u16; N];
-    let mut size = size_of_val(&buffer) as u32;
+    let mut size = size_of_val(buffer) as u32;
     let status = unsafe { RegGetValueW(key.0, null(), name, RRF_RT_REG_SZ, null_mut(), buffer.as_mut_ptr().cast(), &mut size) };
 
     match status
@@ -423,7 +461,14 @@ unsafe fn read_registry_string<const N: usize>(key: &RegistryKey, name: PCWSTR, 
         return Err(report_error(io::ErrorKind::InvalidData, "Registry value must be a nonempty, terminated string", context, print_errors));
     }
 
-    Ok(Some(OsString::from_wide(&buffer[..length - 1])))
+    Ok(Some(length - 1))
+}
+
+
+/// Compares a UTF-16 slice against an ASCII byte literal case-insensitively without allocating.
+fn wide_eq_ignore_ascii_case(wide: &[u16], ascii: &[u8]) -> bool
+{
+    wide.len() == ascii.len() && wide.iter().zip(ascii).all(|(&unit, &expected)| unit <= u16::from(u8::MAX) && (unit as u8).eq_ignore_ascii_case(&expected))
 }
 
 
@@ -470,6 +515,15 @@ fn report_error(kind: io::ErrorKind, message: impl Into<String>, context: &str, 
     error
 }
 
+/// Tracks whether an antivirus display name matched zero, one, or multiple registry registrations.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GuidMatch
+{
+    Unmatched,
+    Unique(ProductGuid),
+    Ambiguous,
+}
+
 /// Owns an opened registry key.
 struct RegistryKey(HKEY);
 
@@ -497,7 +551,7 @@ impl ComApartment
             return Ok(Self(false));
         }
 
-        check_hresult(status, "Initializing COM for machine status", print_errors)?;
+        check_hresult(status, "Initializing COM for machine security", print_errors)?;
         Ok(Self(true))
     }
 }

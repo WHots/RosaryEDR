@@ -4,6 +4,9 @@ use crate::process_telemetry_tests::{ProcessData, collect_process_data};
 use std::io;
 use std::os::windows::io::BorrowedHandle;
 
+#[path = "config.rs"]
+pub mod config;
+
 #[path = "consts.rs"]
 pub mod consts;
 
@@ -14,6 +17,8 @@ pub mod helpers;
 pub mod iat;
 
 pub use helpers::{MemoryRegion, query_memory_regions};
+#[allow(unused_imports, reason = "ScanScratch is exported for reusable multi-region scans and is not yet wired into callers.")]
+pub use helpers::ScanScratch;
 use helpers::memory_error;
 
 

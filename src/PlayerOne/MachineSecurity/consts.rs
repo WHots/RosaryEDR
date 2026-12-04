@@ -6,6 +6,7 @@ pub(super) const SECURE_BOOT_VALUE: PCWSTR = w!("UEFISecureBootEnabled");
 pub(super) const ANTIMALWARE_REGISTRATION_KEY: PCWSTR = w!(r"SOFTWARE\Microsoft\Security Center\Provider\Av");
 pub(super) const ANTIMALWARE_DISPLAY_NAME: PCWSTR = w!("DISPLAYNAME");
 pub(super) const ANTIMALWARE_DISPLAY_NAME_MAX_UNITS: usize = 1_024;
+pub(super) const ANTIMALWARE_STACK_PROVIDERS: usize = 32;
 pub(super) const REGISTRY_KEY_NAME_MAX_UNITS: usize = 256;
 pub(super) const SMARTSCREEN_POLICY_KEY: PCWSTR = w!(r"SOFTWARE\Policies\Microsoft\Windows\System");
 pub(super) const SMARTSCREEN_POLICY_ENABLED: PCWSTR = w!("EnableSmartScreen");

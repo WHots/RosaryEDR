@@ -27,6 +27,7 @@ impl CompiledSignature
         let capacity = match pattern
         {
             SignaturePattern::Bytes(bytes) | SignaturePattern::Masked { bytes, .. } => bytes.len(),
+            
             SignaturePattern::Ida(text) | SignaturePattern::X64Dbg(text) =>
             {
                 if text.len() > MAX_PATTERN_TEXT || !text.is_ascii()
@@ -325,11 +326,13 @@ impl SignatureSet
 pub fn scan_region_signatures(region: &MemoryRegion, start_offset: usize, signatures: &SignatureSet, read_memory: impl FnMut(usize, &mut [u8]) -> io::Result<()>, print_errors: bool) -> io::Result<SignatureData>
 {
     let mut results = Vec::new();
+
     results.try_reserve_exact(signatures.signatures.len()).map_err(|_| signature_error(io::ErrorKind::OutOfMemory, "Could not allocate signature results.", print_errors))?;
 
     for (label, _) in &signatures.signatures
     {
         let mut name = String::new();
+
         name.try_reserve_exact(label.len()).map_err(|_| signature_error(io::ErrorKind::OutOfMemory, "Could not allocate a signature result label.", print_errors))?;
         name.push_str(label);
         results.push(SignatureResult { name, found: false, region_offset: None, address: None });

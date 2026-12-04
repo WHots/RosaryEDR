@@ -1,4 +1,6 @@
-use super::{read_image_file_header, read_image_optional_header, read_process_bytes, validate_process_pe_image, ProcessOptionalHeader, MAX_IMAGE_SECTIONS};
+use super::consts::{MAX_IMAGE_SECTIONS, PE_SIGNATURE};
+use super::helpers::{read_image_file_header, read_image_optional_header};
+use super::{read_process_bytes, validate_process_pe_image, ProcessOptionalHeader};
 use crate::error_handle;
 use std::io;
 use std::mem::size_of;
@@ -36,7 +38,7 @@ pub fn query_process_sections(handle: BorrowedHandle<'_>, image_base_address: us
 {
     let ValidatedImage { image_base_address, nt_headers_address, file_header, optional_header } = validate_image_headers(handle, image_base_address, print_errors)?;
 
-    let Some(table_address) = nt_headers_address.checked_add(4 + size_of::<IMAGE_FILE_HEADER>() + file_header.SizeOfOptionalHeader as usize) else
+    let Some(table_address) = nt_headers_address.checked_add(PE_SIGNATURE.len() + size_of::<IMAGE_FILE_HEADER>() + file_header.SizeOfOptionalHeader as usize) else
     {
         let error = io::Error::new(io::ErrorKind::InvalidData, "The section table address overflows the address range.");
         let _ = error_handle::handle_std_error(&error, "Querying process sections", print_errors);

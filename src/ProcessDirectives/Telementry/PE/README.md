@@ -4,11 +4,13 @@ Windows x64 reader for native x64/WoW64 mapped PE images. Queries borrow process
 
 | File | Responsibility |
 | --- | --- |
+| [data.rs](data.rs) | PE module entry point, image-address and optional-header records, and query re-exports. |
+| [consts.rs](consts.rs) | PEB image-base offsets, section-count limit, PE markers, and basic x64 opcode bytes. |
 | [helpers.rs](helpers.rs) | PEB/image discovery and shared marker/COFF/optional-header validation. |
 | [sections.rs](sections.rs) | Bounded section-table read and owned remote section metadata. |
-| [signatures.rs](signatures.rs) | Labeled byte arrays and exact local-slice matching. |
+| [signatures.rs](signatures.rs) | Exact local-slice matching and re-exports of the signature byte arrays. |
 
-Current integration is [test-only](../README.md#current-integration): `crate::process_pe_tests` exposes `sections` and `signatures`. PE results are separate from Generic's `collect_process_data` and are not collected by ETW callbacks.
+The module compiles in test builds as `crate::process_pe_tests` and exposes `consts`, `helpers`, `sections`, and `signatures`. [Telemetry integration](../README.md#current-integration).
 
 ## API and access
 
@@ -29,7 +31,7 @@ Process queries take `handle: BorrowedHandle<'_>` and `print_errors: bool`. Head
 - Local signature matching: no process access.
 - Use [open_process](../../handle.rs), import `AsHandle`, and borrow with `handle.as_handle()`. Helpers never close the caller's handle.
 
-`helpers.rs::read_process_bytes` is crate-visible for reuse by the [Memory IAT scanner](../README.md#advanced-memory-iat-scanner). It checks address arithmetic, reads into the supplied initialized slice with cached `NtReadVirtualMemory`, and requires the exact requested transfer count. Callers apply their own image/scan bounds.
+`data.rs` re-exports Memory's `read_process_bytes` for the IAT scanner. The reader checks address arithmetic, reads into the supplied initialized slice with cached `NtReadVirtualMemory`, and requires the exact requested transfer count. Callers apply their own image and scan bounds. [Memory IAT scanner](../README.md#advanced-memory-iat-scanner).
 
 ## Returned records
 
@@ -84,6 +86,8 @@ PEB/headers are target-controlled and reads are non-atomic. Memory can change, u
 
 ## Exact byte signatures
 
+The arrays are defined in `consts` and also available through `signatures`.
+
 | Constant | Bytes |
 | --- | --- |
 | `MZ_SIGNATURE` | `4D 5A` |
@@ -110,7 +114,7 @@ Opcode matches establish neither instruction boundaries, executable code, nor ma
 | Successful short remote read | `UnexpectedEof` |
 | Section-vector reservation | `OutOfMemory` |
 
-The shared reader in Memory checks address arithmetic and exact transfer length; PE re-exports it crate-wide for existing internal callers. All remote memory reads use the pinned typed API pointer.
+All remote memory reads use the pinned typed API pointer.
 
 ## Example and verification
 

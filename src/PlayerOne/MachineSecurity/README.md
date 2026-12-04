@@ -1,6 +1,6 @@
-# Client machine status
+# Client machine security
 
-`PlayerOne/MachineStatus` collects read-only Windows status for the local client. Call `machine_status::collect_machine_status(print_errors)` for an owned snapshot or use the individual functions in `machine_status::helpers`. The caller controls the snapshot's lifetime. Each call reads the current Windows view. The ETW entry point starts the process monitor independently.
+`PlayerOne/MachineSecurity` collects read-only Windows security status for the local client. Call `machine_security::collect_machine_security(print_errors)` for an owned snapshot or use the individual functions in `machine_security::helpers`. The caller controls the snapshot's lifetime. Each call reads the current Windows view. The ETW entry point starts the process monitor independently.
 
 | Snapshot field | Standalone helper | Returned data |
 | --- | --- | --- |
@@ -8,17 +8,17 @@
 | `windows_version` | `query_windows_version(print_errors)` | `WindowsVersion { major, minor, build }` from `RtlGetVersion`. Use the build number to distinguish Windows releases sharing the same major and minor numbers. |
 | `tpm` | `query_tpm_status(print_errors)` | `TpmStatus { enabled, version }` with independent results. `query_tpm_enabled` reads the state when WMI instantiated `Win32_Tpm`. It returns `Ok(None)` when WMI exposes zero TPM instances. `query_tpm_version` uses TPM Base Services and returns `V1_2`, `V2_0`, or `Unknown(raw_version)` for a visible device. It returns `Ok(None)` when TPM Base Services finds no compatible TPM. |
 | `hypervisor_present` | `is_hypervisor_present()` | The x64 hypervisor-present bit exposed to Windows. It can be set on a physical Windows host running Hyper-V or virtualization-based security. A clear bit means the processor interface reports no hypervisor. |
-| `antimalware_providers` | `query_antimalware_providers(print_errors)` | An owned list of Windows Security Center antivirus registrations. Each `AntimalwareProvider` has a UTF-16-preserving `name` and a `state` of `On`, `Off`, `Snoozed`, `Expired`, or `Unknown(raw_state)`. `vendor_id()` returns the product registration GUID when available. `On` identifies actively protecting products as reported by Windows Security Center. A successful empty list means Windows Security Center reported zero registrations. |
-| `smartscreen` | `query_smartscreen_status(print_errors)` | `SmartScreenStatus { mode, source }` for Windows Explorer's **Check apps and files** feature. |
+| `antimalware_providers` | `query_antimalware_providers(print_errors)` | An owned list of Windows Security Center antivirus registrations. Each `AntimalwareProvider` has a UTF-16-preserving `name`, a `Copy` `state` (`On`, `Off`, `Snoozed`, `Expired`, or `Unknown(raw_state)`), and an inline `Copy` `vendor_id()` (`Option<ProductGuid>`). `On` identifies actively protecting products as reported by Windows Security Center. A successful empty list means Windows Security Center reported zero registrations. |
+| `smartscreen` | `query_smartscreen_status(print_errors)` | `SmartScreenStatus { mode, source }` (`Copy`, zero Rust heap allocations on the success path) for Windows Explorer's **Check apps and files** feature. |
 
 Each fallible query carries its own `io::Result`. `print_errors` controls diagnostics through `ErrorHandle`. The TPM enabled-state query requires read access to the local `ROOT\CIMV2\Security\MicrosoftTpm` WMI namespace. Firmware settings can hide a TPM from Windows. Antivirus collection requires Windows Security Center, which Microsoft supports on Windows client editions. An unavailable service or a failed query is surfaced as an error.
 
 Registry queries open each key with the required read access before reading values or enumerating subkeys. A missing required key returns a `NotFound` error with the message `Failed to find key`. Other open failures retain their Win32 error codes.
 
 ```rust
-use crate::machine_status::{AntimalwareState, collect_machine_status};
+use crate::machine_security::{AntimalwareState, collect_machine_security};
 
-let status = collect_machine_status(false);
+let status = collect_machine_security(false);
 
 if let Ok(providers) = &status.antimalware_providers
 {
@@ -40,17 +40,17 @@ if let Ok(smartscreen) = status.smartscreen
 
 ## Example snapshot output
 
-Print the full snapshot returned by `collect_machine_status` with Rust's pretty debug formatting.
+Print the full snapshot returned by `collect_machine_security` with Rust's pretty debug formatting.
 
 ```rust
-let status = crate::machine_status::collect_machine_status(false);
+let status = crate::machine_security::collect_machine_security(false);
 println!("{status:#?}");
 ```
 
 This example uses a sample antivirus registration GUID. Values depend on the local machine.
 
 ```text
-MachineStatus {
+MachineSecurity {
     secure_boot: Ok(
         Enabled,
     ),
@@ -80,7 +80,7 @@ MachineStatus {
                 name: "Microsoft Defender Antivirus",
                 state: On,
                 vendor_id: Some(
-                    "{11111111-2222-4333-8444-555555555555}",
+                    {11111111-2222-4333-8444-555555555555},
                 ),
             },
         ],
@@ -96,7 +96,7 @@ MachineStatus {
 
 ## Antimalware vendor ID
 
-`AntimalwareProvider::vendor_id()` returns `Option<&str>` from the owned provider record. The collector matches each live Windows Security Center product by its exact display name to a GUID subkey under `HKLM\SOFTWARE\Microsoft\Security Center\Provider\Av`. The display name must be unique in both sources. Missing, ambiguous, or inaccessible metadata leaves the ID empty while the product name and protection state remain available. When `print_errors` is enabled, a missing registration key is reported as `Failed to find key`. The GUID identifies the Windows Security Center product registration.
+`AntimalwareProvider::vendor_id()` returns `Option<ProductGuid>` (`Copy`, 16-byte inline GUID with `Display`/`Debug` formatting) from the owned provider record without allocating a `String`. The collector matches each live Windows Security Center product by its exact display name to a GUID subkey under `HKLM\SOFTWARE\Microsoft\Security Center\Provider\Av` using stack UTF-16 buffers rather than intermediate maps/strings. The display name must be unique in both sources. Missing, ambiguous, or inaccessible metadata leaves the ID empty while the product name and protection state remain available. When `print_errors` is enabled, a missing registration key is reported as `Failed to find key`. The GUID identifies the Windows Security Center product registration.
 
 ## Microsoft Defender SmartScreen
 

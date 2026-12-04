@@ -98,7 +98,7 @@ let result = collect_signature_data(handle.as_handle(), &region, start_offset, &
 
 The range is exactly `[region.address + start_offset, region.address + region.size)`. Offset zero scans the full region; an offset equal to its length is empty. The list and these bounds are independent of `MemoryData.scan_size`, which limits image-relative consumers such as IAT. Matches never cross a selected region boundary.
 
-Memory rejects null/overflowing bounds, starts past the region, uncommitted/unreadable ranges, and guarded pages before reading. `PAGE_EXECUTE` alone is not treated as read-capable. Memory's permission snapshot can become stale; native read failures remain errors rather than successful negative scans.
+Memory rejects null/overflowing bounds, starts past the region, uncommitted/unreadable (`MEM_FREE`, `MEM_RESERVE`, `PAGE_NOACCESS`) ranges, and excluded page flags (`PAGE_GUARD`, `PAGE_NOCACHE`, `PAGE_WRITECOMBINE`) before reading. On x64, `PAGE_EXECUTE` is treated as read-capable so execute-only payloads can be scanned. Memory's permission snapshot can become stale; native read failures remain errors rather than successful negative scans.
 
 ## Matching and read behavior
 

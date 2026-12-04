@@ -1,49 +1,14 @@
+use super::consts::{MAX_IMAGE_SECTIONS, PEB32_IMAGE_BASE_OFFSET, PEB64_IMAGE_BASE_OFFSET};
+use super::signatures::{contains_signature, MZ_SIGNATURE, PE_SIGNATURE};
+use super::{read_process_bytes, ProcessOptionalHeader, ProcessPeAddress};
 use crate::error_handle;
-pub(crate) use crate::process_memory_tests::helpers::read_process_bytes;
 use crate::process_telemetry_tests::helpers::query_process_basic_information;
-use signatures::{contains_signature, MZ_SIGNATURE, PE_SIGNATURE};
 use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessWow64Information};
 use windows_sys::Win32::System::Diagnostics::Debug::{IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_HEADER, IMAGE_NT_OPTIONAL_HDR32_MAGIC, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_OPTIONAL_HEADER32, IMAGE_OPTIONAL_HEADER64};
 use windows_sys::Win32::System::SystemInformation::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386};
-
-#[path = "signatures.rs"]
-#[allow(dead_code, reason = "The signature catalog includes opcode entries available for future inspection callers.")]
-pub mod signatures;
-
-#[path = "sections.rs"]
-pub mod sections;
-
-/// ImageBaseAddress field offsets in the native x64 and WoW64 x86 PEB layouts.
-const PEB64_IMAGE_BASE_OFFSET: usize = 0x10;
-const PEB32_IMAGE_BASE_OFFSET: usize = 0x08;
-
-/// Windows loader section-count limit, shared by COFF validation and bounded section-table reads.
-const MAX_IMAGE_SECTIONS: usize = 96;
-
-/// Numeric target addresses for the selected PEB and its reported main executable image, with the target's WoW64 state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProcessPeAddress
-{
-    pub peb_base_address: usize,
-    pub image_base_address: usize,
-    pub is_wow64: bool,
-}
-
-
-/// Owned common optional-header fields for a PE32 or PE32+ image; these values describe the image layout and are not a native API buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProcessOptionalHeader
-{
-    pub magic: u16,
-    pub entry_point_rva: u32,
-    pub size_of_image: u32,
-    pub size_of_headers: u32,
-    pub section_alignment: u32,
-}
-
 
 /// Queries a borrowed process's native PEB, selects its native/WoW64 image, and verifies MZ/PE signatures; returns owned addresses and optionally reports failures.
 pub fn query_process_pe_address(handle: BorrowedHandle<'_>, print_errors: bool) -> io::Result<ProcessPeAddress>
@@ -189,7 +154,7 @@ pub fn query_process_image_optional_header(handle: BorrowedHandle<'_>, image_bas
 
 
 /// Reads the optional-header prefix using an already validated COFF header and NT signature address; returns checked common layout fields and optionally reports failures.
-fn read_image_optional_header(handle: BorrowedHandle<'_>, image_base_address: usize, nt_headers_address: usize, file_header: &IMAGE_FILE_HEADER, print_errors: bool) -> io::Result<ProcessOptionalHeader>
+pub(super) fn read_image_optional_header(handle: BorrowedHandle<'_>, image_base_address: usize, nt_headers_address: usize, file_header: &IMAGE_FILE_HEADER, print_errors: bool) -> io::Result<ProcessOptionalHeader>
 {
 
     let Some(optional_header_address) = nt_headers_address.checked_add(PE_SIGNATURE.len() + size_of::<IMAGE_FILE_HEADER>()) else
@@ -283,7 +248,7 @@ fn read_image_optional_header(handle: BorrowedHandle<'_>, image_base_address: us
 
 /// Reads and validates the COFF header following a previously verified NT signature address; returns the native header and optionally reports failures.
 /// SAFETY: The full header is read into an initialized, size-matched byte array before an unaligned local copy; IMAGE_FILE_HEADER contains only integer fields and Windows x64 uses the PE format's little-endian representation.
-fn read_image_file_header(handle: BorrowedHandle<'_>, nt_headers_address: usize, print_errors: bool) -> io::Result<IMAGE_FILE_HEADER>
+pub(super) fn read_image_file_header(handle: BorrowedHandle<'_>, nt_headers_address: usize, print_errors: bool) -> io::Result<IMAGE_FILE_HEADER>
 {
 
     let Some(file_header_address) = nt_headers_address.checked_add(PE_SIGNATURE.len()) else

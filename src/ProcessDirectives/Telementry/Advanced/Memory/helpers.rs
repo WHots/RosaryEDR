@@ -1,15 +1,22 @@
+use super::config::{MEM_IMAGE_EXECUTABLE_ONLY, MEM_MAPPED_EXECUTABLE_ONLY, MEM_PRIVATE_EXECUTABLE_ONLY, SCAN_MEM_IMAGE, SCAN_MEM_MAPPED, SCAN_MEM_PRIVATE};
 use super::consts::{MAX_READ_BUFFER_SIZE, MAX_READ_OVERLAP_SIZE, READ_CHUNK_SIZE};
 use crate::error_handle;
 use crate::process_imports::process_apis;
 use crate::process_pe_tests::ProcessOptionalHeader;
 use std::ffi::c_void;
+use std::fmt;
 use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+use std::ptr;
+use std::sync::atomic::{Ordering, compiler_fence};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_PARAMETER};
-use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_FREE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQueryEx};
+use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualQueryEx};
 
-/// Owned memory-map metadata; readable/writable exclude guarded or uncommitted pages, while executable records committed execution permission even when guarded.
+/// Page protection modifier flags always excluded from region collection and reads.
+const EXCLUDED_PROTECTION_MODIFIERS: u32 = PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE;
+
+/// Owned committed memory-region metadata; excludes uncommitted pages, PAGE_NOACCESS, PAGE_GUARD, PAGE_NOCACHE, and PAGE_WRITECOMBINE from readable/writable/executable flags, and treats x64 PAGE_EXECUTE as readable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryRegion
 {
@@ -26,7 +33,7 @@ pub struct MemoryRegion
 }
 
 
-/// Classifies one OS memory-map record and clears fields that Windows leaves undefined for free/reserved ranges.
+/// Classifies one OS memory-map record and clears fields for uncommitted ranges; x64 PAGE_EXECUTE is readable, while PAGE_NOACCESS, PAGE_GUARD, PAGE_NOCACHE, and PAGE_WRITECOMBINE are excluded.
 impl From<&MEMORY_BASIC_INFORMATION> for MemoryRegion
 {
     fn from(information: &MEMORY_BASIC_INFORMATION) -> Self
@@ -41,28 +48,173 @@ impl From<&MEMORY_BASIC_INFORMATION> for MemoryRegion
             0
         };
         let base_protection = protection & 0xFF;
+        let excluded_modifier = protection & EXCLUDED_PROTECTION_MODIFIERS != 0;
         let guarded = protection & PAGE_GUARD != 0;
 
         Self
         {
             address: information.BaseAddress as usize,
-            allocation_base: (information.State != MEM_FREE && !information.AllocationBase.is_null()).then_some(information.AllocationBase as usize),
+            allocation_base: (committed && !information.AllocationBase.is_null()).then_some(information.AllocationBase as usize),
             size: information.RegionSize,
             state: information.State,
             protection,
-            memory_type: if information.State == MEM_FREE
+            memory_type: if committed
             {
-                0
+                information.Type
             }
             else
             {
-                information.Type
+                0
             },
-            readable: committed && !guarded && matches!(base_protection, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY),
-            writable: committed && !guarded && matches!(base_protection, PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY),
-            executable: committed && matches!(base_protection, PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY),
+            readable: committed && !excluded_modifier && base_protection != PAGE_NOACCESS && matches!(base_protection, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY),
+            writable: committed && !excluded_modifier && matches!(base_protection, PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY),
+            executable: committed && !excluded_modifier && matches!(base_protection, PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY),
             guarded,
         }
+    }
+}
+
+
+/// Reusable bounded read scratch buffer that volatile-wipes remote process bytes on wipe, release, growth, or drop.
+pub struct ScanScratch
+{
+    buffer: Vec<u8>,
+}
+
+
+/// Redacts raw target memory contents while keeping buffer size diagnostics visible.
+impl fmt::Debug for ScanScratch
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result
+    {
+        formatter.debug_struct("ScanScratch").field("len", &self.buffer.len()).field("capacity", &self.buffer.capacity()).finish()
+    }
+}
+
+
+/// Creates an empty scratch buffer without allocating until a region scan runs.
+impl Default for ScanScratch
+{
+    fn default() -> Self
+    {
+        Self::new()
+    }
+}
+
+
+/// Volatile-wipes buffered remote process bytes before the backing allocation is freed.
+impl Drop for ScanScratch
+{
+    fn drop(&mut self)
+    {
+        self.wipe();
+    }
+}
+
+
+/// Manages one bounded streaming read buffer across regions and processes with volatile cleanup.
+impl ScanScratch
+{
+    /// Constructs an empty scratch buffer with zero allocated capacity.
+    pub const fn new() -> Self
+    {
+        Self
+        {
+            buffer: Vec::new(),
+        }
+    }
+
+
+    /// Returns the currently allocated byte capacity of the reusable read buffer.
+    pub fn capacity(&self) -> usize
+    {
+        self.buffer.capacity()
+    }
+
+
+    /// Volatile-zeros all initialized bytes in place while keeping the allocated capacity for reuse.
+    pub fn wipe(&mut self)
+    {
+        wipe_bytes(&mut self.buffer);
+    }
+
+
+    /// Volatile-zeros buffered remote bytes and frees the backing allocation when finishing a process or parking a worker.
+    pub fn release(&mut self)
+    {
+        self.wipe();
+        self.buffer = Vec::new();
+    }
+
+
+    /// Streams a readable region suffix using this reusable buffer and consts.rs limits; visit receives region-relative offsets and returns false to stop.
+    pub fn read_region_chunks(&mut self, region: &MemoryRegion, start_offset: usize, overlap_size: usize, mut read_memory: impl FnMut(usize, &mut [u8]) -> io::Result<()>, mut visit: impl FnMut(usize, &[u8]) -> bool, print_errors: bool) -> io::Result<usize>
+    {
+        if region.address == 0 || region.address.checked_add(region.size).is_none() || start_offset > region.size || overlap_size > MAX_READ_OVERLAP_SIZE
+        {
+            return Err(memory_error(io::ErrorKind::InvalidInput, "The region has an invalid address/offset or overlap exceeds MAX_READ_OVERLAP_SIZE.", print_errors));
+        }
+
+        if region.state != MEM_COMMIT || !region.readable || region.guarded || region.protection & EXCLUDED_PROTECTION_MODIFIERS != 0 || region.protection & 0xFF == PAGE_NOACCESS
+        {
+            return Err(memory_error(io::ErrorKind::PermissionDenied, "The selected region is not committed, readable, and free of excluded page flags.", print_errors));
+        }
+
+        let scan_size = region.size - start_offset;
+
+        if scan_size == 0
+        {
+            return Ok(0);
+        }
+
+        let capacity = READ_CHUNK_SIZE.min(scan_size).checked_add(overlap_size).filter(|&size| size <= MAX_READ_BUFFER_SIZE).ok_or_else(|| memory_error(io::ErrorKind::InvalidInput, "The requested read buffer overflows or exceeds MAX_READ_BUFFER_SIZE.", print_errors))?;
+        let buffer = self.prepare_buffer(capacity, print_errors)?;
+
+        let mut bytes_read = 0;
+        let mut overlap = 0;
+
+        while bytes_read < scan_size
+        {
+            let length = READ_CHUNK_SIZE.min(scan_size - bytes_read);
+
+            if let Err(error) = read_memory(region.address + start_offset + bytes_read, &mut buffer[overlap..overlap + length])
+            {
+                let _ = error_handle::handle_std_error(&error, "Reading process memory region", print_errors);
+                return Err(error);
+            }
+
+            let window_offset = start_offset + bytes_read - overlap;
+            let window_length = overlap + length;
+            bytes_read += length;
+
+            if !visit(window_offset, &buffer[..window_length])
+            {
+                break;
+            }
+
+            overlap = overlap_size.min(window_length);
+            buffer.copy_within(window_length - overlap..window_length, 0);
+        }
+
+        Ok(bytes_read)
+    }
+
+
+    /// Ensures the backing buffer holds at least required initialized bytes; wipes and releases before growing so old remote bytes never remain in a reallocated block.
+    fn prepare_buffer(&mut self, required: usize, print_errors: bool) -> io::Result<&mut [u8]>
+    {
+        if required > self.buffer.capacity()
+        {
+            self.release();
+            self.buffer.try_reserve_exact(required).map_err(|_| memory_error(io::ErrorKind::OutOfMemory, "Could not allocate the memory-region read buffer.", print_errors))?;
+        }
+
+        if self.buffer.len() < required
+        {
+            self.buffer.resize(required, 0);
+        }
+
+        Ok(&mut self.buffer[..required])
     }
 }
 
@@ -99,7 +251,7 @@ impl<F: FnMut(usize, &mut [u8]) -> io::Result<()>> MemoryReader<F>
 }
 
 
-/// Collects all free/reserved/committed regions and their access classifications without PE headers or names; requires PROCESS_QUERY_INFORMATION, reads no contents, and optionally reports errors without partial data.
+/// Collects committed regions matching config.rs toggles (MEM_PRIVATE, MEM_MAPPED, MEM_IMAGE) while excluding MEM_FREE, MEM_RESERVE, PAGE_NOACCESS, PAGE_GUARD, PAGE_NOCACHE, and PAGE_WRITECOMBINE; requires PROCESS_QUERY_INFORMATION and reads no contents.
 /// SAFETY: The borrowed handle remains live; VirtualQueryEx writes one initialized, size-matched local structure. Queried remote addresses are numeric input only and never dereferenced locally.
 pub fn query_memory_regions(handle: BorrowedHandle<'_>, print_errors: bool) -> io::Result<Vec<MemoryRegion>>
 {
@@ -142,8 +294,13 @@ pub fn query_memory_regions(handle: BorrowedHandle<'_>, print_errors: bool) -> i
             return Err(memory_error(io::ErrorKind::Interrupted, "The process memory map changed or returned a nonadvancing region; retry collection.", print_errors));
         }
 
-        regions.try_reserve(1).map_err(|_| memory_error(io::ErrorKind::OutOfMemory, "Could not allocate memory-region metadata.", print_errors))?;
-        regions.push(MemoryRegion::from(&information));
+        let region = MemoryRegion::from(&information);
+
+        if region_matches_filter(&region, SCAN_MEM_PRIVATE, MEM_PRIVATE_EXECUTABLE_ONLY, SCAN_MEM_MAPPED, MEM_MAPPED_EXECUTABLE_ONLY, SCAN_MEM_IMAGE, MEM_IMAGE_EXECUTABLE_ONLY)
+        {
+            regions.try_reserve(1).map_err(|_| memory_error(io::ErrorKind::OutOfMemory, "Could not allocate memory-region metadata.", print_errors))?;
+            regions.push(region);
+        }
 
         address = end;
     }
@@ -177,9 +334,9 @@ pub fn entry_point_region(image_base_address: usize, header: &ProcessOptionalHea
             continue;
         }
 
-        if selected.is_some() || region.state != MEM_COMMIT || !region.readable || !region.executable || region.guarded || region.protection & PAGE_GUARD != 0
+        if selected.is_some() || region.state != MEM_COMMIT || !region.readable || !region.executable || region.guarded || region.protection & EXCLUDED_PROTECTION_MODIFIERS != 0 || region.protection & 0xFF == PAGE_NOACCESS
         {
-            return Err(memory_error(io::ErrorKind::InvalidData, "The entry point has overlapping mappings or is not in readable, unguarded executable memory.", print_errors));
+            return Err(memory_error(io::ErrorKind::InvalidData, "The entry point has overlapping mappings or is not in readable, executable memory free of excluded page flags.", print_errors));
         }
 
         selected = Some((*region, entry_address - region.address));
@@ -189,57 +346,11 @@ pub fn entry_point_region(image_base_address: usize, header: &ProcessOptionalHea
 }
 
 
-/// Streams a readable region suffix using consts.rs buffer limits; visit receives region-relative offsets and returns false to stop. Callbacks must fill the entire buffer or fail; returns actual transferred bytes and frees its buffer on return.
-pub fn read_region_chunks(region: &MemoryRegion, start_offset: usize, overlap_size: usize, mut read_memory: impl FnMut(usize, &mut [u8]) -> io::Result<()>, mut visit: impl FnMut(usize, &[u8]) -> bool, print_errors: bool) -> io::Result<usize>
+/// Streams a readable region suffix using consts.rs buffer limits; visit receives region-relative offsets and returns false to stop. Callbacks must fill the entire buffer or fail; returns actual transferred bytes and volatile-wipes its buffer before freeing on return.
+pub fn read_region_chunks(region: &MemoryRegion, start_offset: usize, overlap_size: usize, read_memory: impl FnMut(usize, &mut [u8]) -> io::Result<()>, visit: impl FnMut(usize, &[u8]) -> bool, print_errors: bool) -> io::Result<usize>
 {
-    if region.address == 0 || region.address.checked_add(region.size).is_none() || start_offset > region.size || overlap_size > MAX_READ_OVERLAP_SIZE
-    {
-        return Err(memory_error(io::ErrorKind::InvalidInput, "The region has an invalid address/offset or overlap exceeds MAX_READ_OVERLAP_SIZE.", print_errors));
-    }
-
-    if region.state != MEM_COMMIT || !region.readable || region.guarded || region.protection & PAGE_GUARD != 0
-    {
-        return Err(memory_error(io::ErrorKind::PermissionDenied, "The selected region is not committed, readable, and unguarded.", print_errors));
-    }
-
-    let scan_size = region.size - start_offset;
-
-    if scan_size == 0
-    {
-        return Ok(0);
-    }
-
-    let capacity = READ_CHUNK_SIZE.min(scan_size).checked_add(overlap_size).filter(|&size| size <= MAX_READ_BUFFER_SIZE).ok_or_else(|| memory_error(io::ErrorKind::InvalidInput, "The requested read buffer overflows or exceeds MAX_READ_BUFFER_SIZE.", print_errors))?;
-    let mut buffer = Vec::new();
-    buffer.try_reserve_exact(capacity).map_err(|_| memory_error(io::ErrorKind::OutOfMemory, "Could not allocate the memory-region read buffer.", print_errors))?;
-    buffer.resize(capacity, 0);
-    let mut bytes_read = 0;
-    let mut overlap = 0;
-
-    while bytes_read < scan_size
-    {
-        let length = READ_CHUNK_SIZE.min(scan_size - bytes_read);
-
-        if let Err(error) = read_memory(region.address + start_offset + bytes_read, &mut buffer[overlap..overlap + length])
-        {
-            let _ = error_handle::handle_std_error(&error, "Reading process memory region", print_errors);
-            return Err(error);
-        }
-
-        let window_offset = start_offset + bytes_read - overlap;
-        let window_length = overlap + length;
-        bytes_read += length;
-
-        if !visit(window_offset, &buffer[..window_length])
-        {
-            break;
-        }
-
-        overlap = overlap_size.min(window_length);
-        buffer.copy_within(window_length - overlap..window_length, 0);
-    }
-
-    Ok(bytes_read)
+    let mut scratch = ScanScratch::new();
+    scratch.read_region_chunks(region, start_offset, overlap_size, read_memory, visit, print_errors)
 }
 
 
@@ -286,4 +397,66 @@ pub(super) fn memory_error(kind: io::ErrorKind, message: &str, print_errors: boo
     let error = io::Error::new(kind, message);
     let _ = error_handle::handle_std_error(&error, "Collecting or processing process memory", print_errors);
     error
+}
+
+
+/// Evaluates hard state/protection exclusions and config.rs memory-type and executable-only toggles for one classified region.
+fn region_matches_filter(region: &MemoryRegion, scan_private: bool, private_exec_only: bool, scan_mapped: bool, mapped_exec_only: bool, scan_image: bool, image_exec_only: bool) -> bool
+{
+    if region.state != MEM_COMMIT || !region.readable || region.guarded || region.protection & EXCLUDED_PROTECTION_MODIFIERS != 0 || region.protection & 0xFF == PAGE_NOACCESS
+    {
+        return false;
+    }
+
+    let (enabled, executable_only) = match region.memory_type
+    {
+        MEM_PRIVATE => (scan_private, private_exec_only),
+        MEM_MAPPED => (scan_mapped, mapped_exec_only),
+        MEM_IMAGE => (scan_image, image_exec_only),
+        _ => return false,
+    };
+
+    enabled && (!executable_only || region.executable)
+}
+
+
+/// Overwrites every byte in bytes with zero using aligned word/byte volatile stores and a compiler fence so the wipe cannot be eliminated.
+/// SAFETY: Every element of bytes is initialized and uniquely borrowed, usize accepts all bit patterns without padding, and align_to_mut yields disjoint valid aligned slices covering bytes.
+fn wipe_bytes(bytes: &mut [u8])
+{
+    if bytes.is_empty()
+    {
+        return;
+    }
+
+    let (prefix, words, suffix) = unsafe
+    {
+        bytes.align_to_mut::<usize>()
+    };
+
+    for byte in prefix
+    {
+        unsafe
+        {
+            ptr::write_volatile(byte, 0);
+        }
+    }
+
+    for word in words
+    {
+        unsafe
+        {
+            ptr::write_volatile(word, 0);
+        }
+    }
+
+    for byte in suffix
+    {
+        unsafe
+        {
+            ptr::write_volatile(byte, 0);
+        }
+    }
+
+    compiler_fence(Ordering::SeqCst);
 }

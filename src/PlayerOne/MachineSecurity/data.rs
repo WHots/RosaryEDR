@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fmt;
 use std::io;
 
 #[path = "consts.rs"]
@@ -53,21 +54,50 @@ pub enum AntimalwareState
     Unknown(i32),
 }
 
-/// Display name, state, and optional registration GUID of an antivirus product.
+/// Windows Security Center antivirus product GUID stored inline as a Copy value without heap allocation.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub struct ProductGuid
+{
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+
+impl fmt::Display for ProductGuid
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result
+    {
+        write!(formatter, "{{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}}}", self.data1, self.data2, self.data3, self.data4[0], self.data4[1], self.data4[2], self.data4[3], self.data4[4], self.data4[5], self.data4[6], self.data4[7])
+    }
+}
+
+
+impl fmt::Debug for ProductGuid
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result
+    {
+        fmt::Display::fmt(self, formatter)
+    }
+}
+
+/// Display name, state, and optional inline registration GUID of an antivirus product.
 #[derive(Debug, Eq, PartialEq)]
 pub struct AntimalwareProvider
 {
     pub name: OsString,
     pub state: AntimalwareState,
-    vendor_id: Option<String>,
+    vendor_id: Option<ProductGuid>,
 }
+
 
 impl AntimalwareProvider
 {
     /// Returns the Windows Security Center product GUID when the registration can be matched.
-    pub fn vendor_id(&self) -> Option<&str>
+    pub const fn vendor_id(&self) -> Option<ProductGuid>
     {
-        self.vendor_id.as_deref()
+        self.vendor_id
     }
 }
 
@@ -99,9 +129,9 @@ pub struct SmartScreenStatus
     pub source: SmartScreenSource,
 }
 
-/// Owned, in-memory snapshot with independent results for fallible queries.
+/// Owned, in-memory snapshot with independent results for fallible security queries.
 #[derive(Debug)]
-pub struct MachineStatus
+pub struct MachineSecurity
 {
     pub secure_boot: io::Result<SecureBootStatus>,
     pub windows_version: io::Result<WindowsVersion>,
@@ -112,10 +142,11 @@ pub struct MachineStatus
 }
 
 
-/// Collects the local machine status and optionally reports query errors through ErrorHandle.
-pub fn collect_machine_status(print_errors: bool) -> MachineStatus
+/// Collects the local machine security state and optionally reports query errors through ErrorHandle.
+pub fn collect_machine_security(print_errors: bool) -> MachineSecurity
 {
-    MachineStatus {
+    MachineSecurity
+    {
         secure_boot: helpers::query_secure_boot(print_errors),
         windows_version: helpers::query_windows_version(print_errors),
         tpm: helpers::query_tpm_status(print_errors),

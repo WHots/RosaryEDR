@@ -5,8 +5,8 @@ Windows x64 metadata from an already-open process. This README is the integratio
 | Component | Entry point | Returned data |
 | --- | --- | --- |
 | [Generic](Generic/README.md) | `Generic/data.rs::collect_process_data` | One owned `ProcessData` from nine queries, including `is_elevated`; every field/nested record is documented there. |
-| [PE](PE/README.md) | `PE/helpers.rs`; `sections` and `signatures` submodules | Main-image address, marker/header checks, sections, exact byte matching. |
-| [Advanced memory](Advanced/Memory/README.md) | `Advanced/Memory/data.rs::collect_memory_data`; `query_memory_regions` for standalone ranges | Shared `MemoryData` with Generic/PE metadata and one full `regions` list classified by state, type, readable/writable/executable access, and guard status. Owns range selection, shared readers, and configurable streaming buffer limits in `Memory/consts.rs`. |
+| [PE](PE/README.md) | `PE/data.rs` | Main-image address, marker/header checks, sections, and exact byte matching. `PE/consts.rs` defines layout constants and signature bytes. |
+| [Advanced memory](Advanced/Memory/README.md) | `Advanced/Memory/data.rs::collect_memory_data`; `query_memory_regions` for standalone ranges | Shared `MemoryData` with Generic/PE metadata and filtered committed `regions` (`MEM_PRIVATE`, `MEM_MAPPED`, `MEM_IMAGE`) controlled by `Memory/config.rs`, excluding `MEM_FREE`, `MEM_RESERVE`, `PAGE_NOACCESS`, `PAGE_GUARD`, `PAGE_NOCACHE`, and `PAGE_WRITECOMBINE`. Owns range selection, volatile-wiped `ScanScratch`, shared readers, and configurable streaming buffer limits in `Memory/consts.rs`. |
 | [IAT](Advanced/Memory/IAT/README.md) | `Memory/iat::collect_import_data` | Consumes `MemoryData`; returns selected API import hits/counts, IAT-slot locations, and explicit unresolved imports. |
 | [Signatures](Advanced/Signatures/README.md) | `Advanced/Signatures/data.rs::collect_signature_data` | Accepts a caller-selected `MemoryRegion`, starting offset, and reusable `SignatureSet`; compares streamed bytes against generic exact/masked arrays and returns owned region-relative matches. Optional IDA/x64dbg inputs normalize once; discovery and reads belong to Memory. |
 | [Handles](../handle.rs) | `open_process` | Owned non-inheritable process handle; [contract](../../../README.md#process-handles). |
@@ -22,8 +22,8 @@ Windows x64 metadata from an already-open process. This README is the integratio
 | `process_handle_tests` | `ProcessDirectives/handle.rs` |
 | `process_imports` | `ProcessDirectives/imports.rs` |
 | `process_telemetry_tests` | `Generic/data.rs`; exposes `helpers`, `handle_objects`, `window_objects` |
-| `process_pe_tests` | `PE/helpers.rs`; exposes `sections`, `signatures` |
-| `process_memory_tests` | `Advanced/Memory/data.rs`; exposes configurable read limits in `consts`, shared `helpers`, and `iat` (`IAT/data.rs`) |
+| `process_pe_tests` | `PE/data.rs` exposes `consts`, `helpers`, `sections`, and `signatures` |
+| `process_memory_tests` | `Advanced/Memory/data.rs`; exposes region toggles in `config`, configurable read limits in `consts`, shared `helpers` (including `ScanScratch`), and `iat` (`IAT/data.rs`) |
 | `process_signature_tests` | `Advanced/Signatures/data.rs`; exports `SignatureSet` and exposes `consts`/`helpers` for generic pattern lists, reusable local matching, and Memory-provided region reads |
 
 Runtime starts the [ETW monitor](../../ETW/README.md). Telemetry is not invoked by process-start callbacks. PE results are separate from Generic's record.
